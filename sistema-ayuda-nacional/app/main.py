@@ -62,7 +62,7 @@ async def ciclo_de_vida(_app: FastAPI):
 
 app = FastAPI(
     lifespan=ciclo_de_vida,
-    title="Sistema de Ayuda Nacional — Nodo Central",
+    title="Réplica — Nodo Central",
     description="Coordinación de reportes ciudadanos y centros territoriales. Terremoto Colombia, agosto 2026. No maneja pagos.",
     version="0.1.0",
 )
@@ -81,7 +81,7 @@ app.add_middleware(SlowAPIMiddleware)
 @app.get("/")
 def root():
     return {
-        "servicio": "Sistema de Ayuda Nacional — Nodo Central",
+        "servicio": "Réplica — Nodo Central",
         "alcance": "Terremoto Colombia, 10 de agosto de 2026 — coordinación nacional",
         "alerta_seguridad": ALERTA_SEGURIDAD,
     }

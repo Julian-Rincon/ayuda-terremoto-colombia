@@ -1,15 +1,3 @@
-# NOTA sobre `fromDatabase`: la sintaxis de abajo (name/property: connectionString,
-# referenciando el `name` de la entrada en `databases:`) sigue el blueprint spec
-# publicado por Render (https://render.com/docs/blueprint-spec#fromdatabase) al
-# momento de este cambio. No se pudo probar contra la cuenta real de Render (esta
-# tarea no crea servicios reales, solo edita este archivo declarativo) — revisar
-# que el blueprint valide sin errores en el dashboard de Render antes de desplegar.
-databases:
-  - name: ayuda-terremoto-db
-    plan: free
-    databaseName: ayuda_terremoto_nacional
-    user: ayuda_terremoto
-
 services:
   - type: web
     name: ayuda-terremoto-nacional
@@ -28,10 +16,10 @@ services:
         generateValue: true
       - key: NODOS_SECRETO_INICIAL
         generateValue: true
+      # Base en Neon (plan gratis sin vencimiento). La connection string se pone a mano
+      # en el dashboard de Render; la base gratis de Render se vencía a los 30 días.
       - key: DATABASE_URL
-        fromDatabase:
-          name: ayuda-terremoto-db
-          property: connectionString
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       # WhatsApp: se cargan a mano en el dashboard de Render por quien

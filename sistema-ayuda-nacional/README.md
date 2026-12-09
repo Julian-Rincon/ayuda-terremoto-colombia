@@ -1,4 +1,4 @@
-# Sistema de Ayuda Nacional — Nodo Central
+# Réplica — Nodo Central
 
 Backend del **Nodo Central** de la arquitectura híbrida descrita en
 [`planoidea.md`](../planoidea.md): coordina reportes ciudadanos (WhatsApp,

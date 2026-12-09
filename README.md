@@ -1,4 +1,4 @@
-# Ayuda Terremoto Colombia
+# Réplica — coordinación de ayuda tras el terremoto en Colombia
 
 ## 🔗 Demo en vivo
 

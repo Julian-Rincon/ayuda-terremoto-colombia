@@ -19,7 +19,7 @@ export default function Inicio() {
 
   return (
     <div className="inicio">
-      <h1>Ayuda Terremoto Colombia</h1>
+      <h1>Réplica</h1>
       <p className="ayuda">
         Conectamos a quien necesita ayuda con quien puede darla, tras el terremoto del 10 de agosto de 2026. Este
         panorama se actualiza con lo que reportan las comunidades y confirman los coordinadores en cada zona — no
