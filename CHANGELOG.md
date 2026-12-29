@@ -3,10 +3,27 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 El proyecto no publica versiones etiquetadas: lo que se mantiene es `main`.
 
-## Sin publicar
+## [1.0.0] - 2026-12-29
 
 ### Agregado
 
+- **Backend robusto para Render gratis + Neon.** El arranque ya no se cae si la
+  base está apagada o tarda: las migraciones (Alembic) y la semilla corren en
+  segundo plano con reintentos y espera creciente. Mientras la base no está
+  lista, los endpoints responden 503 con `Retry-After` y cabeceras CORS.
+- **`GET /vivo`** como health check de Render sin tocar la base; `/salud`
+  mantiene su contrato. Así Neon no se despierta cada pocos segundos.
+- **Migración inicial de Alembic** equivalente exacta a `app/models.py`, con
+  bloqueo consultivo en Postgres, `stamp` para bases creadas con `create_all`
+  y prueba de que modelos y migraciones no divergen.
+- **Semilla atómica e idempotente** que completa lo que falte sin duplicar ni
+  pisar cambios de coordinación.
+- **Escucha de USGS sin consultar la base en cada ciclo**: recuerda en memoria
+  los ids ya procesados (con tope), tolera fallos de sesión/red y hace rollback
+  ante errores.
+- Pool de Postgres con `pool_pre_ping`, `pool_recycle` de 280 s, pool pequeño,
+  timeouts cortos y keepalives TCP, compatible con el endpoint `-pooler` de
+  Neon. Apagado ordenado: cancela y espera tareas, y cierra el pool.
 - **WhatsApp conectable por quien despliegue.** Handshake de verificación que
   Meta exige (`GET /api/v1/webhooks/whatsapp`), acuse de recibo opcional
   hacia quien escribe, y aviso en el arranque si la configuración quedó a
@@ -18,7 +35,7 @@ El proyecto no publica versiones etiquetadas: lo que se mantiene es `main`.
   (30 días) con rotación en cada uso; el nodo local renueva solo al recuperar
   conexión, cada 30 minutos y antes de vaciar la cola offline.
 - **`GET /salud`** — consulta la base y responde 503 si no contesta, para
-  monitoreo externo. Con health check en Render y workflow de disponibilidad.
+  monitoreo externo. Con workflow de disponibilidad.
 - **`docker compose up`** levanta PostGIS, backend y PWA juntos.
 - **Capas WMS/WFS** sobre PostGIS servidas por GeoServer, como vistas de las
   tablas reales. Opcionales: sin `VITE_WMS_URL` el mapa queda igual.
@@ -29,6 +46,8 @@ El proyecto no publica versiones etiquetadas: lo que se mantiene es `main`.
 
 ### Corregido
 
+- **El broadcast de WebSocket retira clientes muertos** sin cortar el envío al
+  resto y los envíos tienen timeout para no colgarse con un cliente lento.
 - **`GET /api/v1/reportes` exponía el teléfono de quien reportó por
   WhatsApp.** El endpoint es público a propósito (la cola de verificación
   debe ser auditable), pero devolvía `id_externo`, que para ese canal es el

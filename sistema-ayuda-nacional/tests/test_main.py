@@ -8,6 +8,7 @@ from app import seed_data as seed_data_module
 from app.database import Base, get_db
 from app.integrations import usgs
 from app.main import app
+from app import main as main_module
 from app.rate_limit import limiter
 from tests.conftest import build_test_engine, reset_schema
 
@@ -16,11 +17,16 @@ async def _usgs_loop_noop():
     return
 
 
+async def _preparar_base_noop():
+    return
+
+
 @pytest.fixture()
 def client(monkeypatch):
     monkeypatch.setattr(ai_helper, "GROQ_API_KEY", "")  # clasificación determinística en tests
     monkeypatch.setenv("NODOS_SECRETO_INICIAL", "cambia-esto-en-produccion")
     monkeypatch.setattr(usgs, "escuchar_usgs_loop", _usgs_loop_noop)  # nunca llamar a la red real en tests
+    monkeypatch.setattr(main_module, "preparar_base_con_reintentos", _preparar_base_noop)
     limiter.reset()  # cada test empieza con su propio cupo, sin arrastrar el de tests anteriores
 
     # Mismo motor que usa tests/conftest.py: SQLite en memoria por defecto,

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -7,17 +8,19 @@ from typing import List, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
+from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
-from . import auth, dedup, models, pipeline, schemas, seed_data
+from . import auth, dedup, models, pipeline, schemas
 from .ai_helper import clasificar_reporte, generar_resumen_necesidades, generar_resumen_sismico
+from .arranque import preparar_base_con_reintentos
 from .config_checks import advertir_configuracion_parcial_whatsapp, verificar_secretos_de_produccion
-from .database import Base, engine, get_db
+from .database import BaseNoDisponible, engine, get_db
 from .hxl_export import generar_sitrep_hxl
 from .integrations import usgs, whatsapp
 from .integrations.ushahidi import sincronizar_ushahidi
@@ -25,10 +28,13 @@ from .rate_limit import limiter
 from .tiempo import ahora_utc
 from .websocket_manager import manager
 
+logger = logging.getLogger("principal")
+
+# Los secretos de producción se revisan al importar: si están mal, el proceso
+# no debe arrancar. La base, en cambio, NO se toca al importar: se prepara en
+# segundo plano dentro del lifespan (Neon puede estar despierta o no).
 verificar_secretos_de_produccion()
 advertir_configuracion_parcial_whatsapp()
-
-Base.metadata.create_all(bind=engine)
 
 ALERTA_SEGURIDAD = (
     "Este sistema NO maneja donaciones ni pagos. Para donar dinero, use "
@@ -38,34 +44,82 @@ ALERTA_SEGURIDAD = (
     "voluntario, damnificado o para un subsidio."
 )
 
+_tarea_base: Optional[asyncio.Task] = None
 _tarea_usgs: Optional[asyncio.Task] = None
 _INICIADO_EN = time.time()
+
+RETRY_AFTER_SEGUNDOS = 5
+MENSAJE_BASE_NO_DISPONIBLE = (
+    "La base de datos no está disponible en este momento. "
+    "Intenta de nuevo en unos segundos."
+)
 
 
 @asynccontextmanager
 async def ciclo_de_vida(_app: FastAPI):
     """
     Arranque y apagado del servicio. Reemplaza a @app.on_event, deprecado en
-    FastAPI: con un solo bloque queda a la vista que la tarea que se lanza al
-    arrancar es exactamente la que se cancela al apagar.
+    FastAPI: con un solo bloque queda a la vista que las tareas que se lanzan
+    al arrancar son exactamente las que se cancelan y esperan al apagar.
+
+    La base se prepara en segundo plano: el arranque no se cae si Neon tarda
+    o está apagada, y mientras tanto /vivo sigue respondiendo.
     """
-    global _tarea_usgs
-    db = next(get_db())
-    seed_data.sembrar_datos_iniciales(db)
+    global _tarea_base, _tarea_usgs
+    _tarea_base = asyncio.create_task(preparar_base_con_reintentos())
     _tarea_usgs = asyncio.create_task(usgs.escuchar_usgs_loop())
 
-    yield
-
-    if _tarea_usgs:
-        _tarea_usgs.cancel()
+    try:
+        yield
+    finally:
+        tareas = [t for t in (_tarea_base, _tarea_usgs) if t is not None]
+        for tarea in tareas:
+            tarea.cancel()
+        if tareas:
+            await asyncio.gather(*tareas, return_exceptions=True)
+        _tarea_base = None
+        _tarea_usgs = None
+        engine.dispose()
 
 
 app = FastAPI(
     lifespan=ciclo_de_vida,
     title="Réplica — Nodo Central",
     description="Coordinación de reportes ciudadanos y centros territoriales. Terremoto Colombia, agosto 2026. No maneja pagos.",
-    version="0.1.0",
+    version="1.0.0",
 )
+
+
+def _respuesta_base_no_disponible(detalle) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": detalle},
+        headers={"Retry-After": str(RETRY_AFTER_SEGUNDOS)},
+    )
+
+
+async def _manejar_base_no_disponible(request: Request, error: Exception):
+    # No se expone la URL de conexión ni el detalle interno: solo un mensaje
+    # claro para la PWA y el tiempo sugerido antes de reintentar.
+    if request.url.path == "/salud":
+        estado = schemas.EstadoSalud(
+            estado="degradado",
+            base_de_datos="sin conexión",
+            version=app.version,
+            segundos_activo=int(time.time() - _INICIADO_EN),
+        )
+        return _respuesta_base_no_disponible(estado.model_dump())
+    logger.error("Base de datos no disponible (%s)", type(error).__name__)
+    return _respuesta_base_no_disponible(MENSAJE_BASE_NO_DISPONIBLE)
+
+
+for _tipo_error_base in (
+    BaseNoDisponible,
+    OperationalError,
+    InterfaceError,
+    PoolTimeoutError,
+):
+    app.add_exception_handler(_tipo_error_base, _manejar_base_no_disponible)
 
 app.add_middleware(
     CORSMiddleware,
@@ -87,12 +141,22 @@ def root():
     }
 
 
+@app.get("/vivo")
+def vivo():
+    """
+    Liveness puro: responde 200 mientras el proceso esté arriba, sin tocar la
+    base. Render lo consulta cada pocos segundos; si usara /salud, despertaría
+    Neon constantemente y gastaría el cupo mensual de cómputo gratis.
+    """
+    return {"estado": "vivo"}
+
+
 @app.get("/salud", response_model=schemas.EstadoSalud)
 def salud(db: Session = Depends(get_db)):
     """
-    Chequeo para monitoreo externo (UptimeRobot, Better Stack, el health check
-    de Render). Toca la base real: si la consulta falla responde 503, que es lo
-    que un monitor necesita para avisar en vez de ver un 200 vacío.
+    Chequeo para monitoreo externo (UptimeRobot, Better Stack). Toca la base
+    real: si la consulta falla responde 503, que es lo que un monitor necesita
+    para avisar en vez de ver un 200 vacío.
     """
     try:
         db.execute(text("SELECT 1"))
@@ -107,7 +171,11 @@ def salud(db: Session = Depends(get_db)):
         segundos_activo=int(time.time() - _INICIADO_EN),
     )
     if not base_ok:
-        raise HTTPException(503, estado.model_dump())
+        raise HTTPException(
+            503,
+            estado.model_dump(),
+            headers={"Retry-After": str(RETRY_AFTER_SEGUNDOS)},
+        )
     return estado
 
 
@@ -669,4 +737,6 @@ async def websocket_endpoint(websocket: WebSocket):
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)

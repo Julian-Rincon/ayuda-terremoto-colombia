@@ -1,6 +1,12 @@
+import asyncio
 import json
+import logging
 
 from fastapi import WebSocket
+
+logger = logging.getLogger(__name__)
+
+TIEMPO_ENVIO_SEGUNDOS = 5
 
 
 class ConnectionManager:
@@ -19,14 +25,21 @@ class ConnectionManager:
 
     async def broadcast(self, tipo: str, data: dict):
         mensaje = json.dumps({"tipo": tipo, "data": data}, default=str)
-        vivos = []
-        for connection in self.active_connections:
+        # Copia: un cliente puede desconectarse o conectarse mientras se
+        # envía; no se pisa la lista con un snapshot viejo.
+        for connection in list(self.active_connections):
             try:
-                await connection.send_text(mensaje)
-                vivos.append(connection)
+                await asyncio.wait_for(
+                    connection.send_text(mensaje),
+                    timeout=TIEMPO_ENVIO_SEGUNDOS,
+                )
             except Exception:
-                pass
-        self.active_connections = vivos
+                self.disconnect(connection)
+                try:
+                    await connection.close()
+                except Exception:
+                    pass
+                logger.debug("Cliente WebSocket muerto retirado del broadcast")
 
 
 manager = ConnectionManager()
