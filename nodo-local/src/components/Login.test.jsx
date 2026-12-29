@@ -87,6 +87,21 @@ describe('Login', () => {
     expect(screen.getByRole('button', { name: /ingresar/i })).toBeEnabled()
   })
 
+  it('si el servidor está despertando (503), lo dice claro en vez de culpar a las credenciales', async () => {
+    const user = userEvent.setup()
+    const error = new Error('503 Service Unavailable')
+    error.status = 503
+    error.transitorio = true
+    api.login.mockRejectedValue(error)
+
+    render(<Login onLogin={vi.fn()} />)
+    await user.type(screen.getByLabelText(/id de territorio/i), 'choco')
+    await user.type(screen.getByLabelText(/secreto/i), 'clave-secreta')
+    await user.click(screen.getByRole('button', { name: /ingresar/i }))
+
+    expect(await screen.findByText(/El servidor está despertando/i)).toBeInTheDocument()
+  })
+
   it('muestra error si el login es válido pero no existe un centro para ese id de territorio', async () => {
     const user = userEvent.setup()
     const onLogin = vi.fn()

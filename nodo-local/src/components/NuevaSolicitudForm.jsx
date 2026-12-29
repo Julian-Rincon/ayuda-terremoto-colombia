@@ -2,6 +2,22 @@ import { useState } from 'react'
 import * as db from '../db.js'
 import { sincronizarPendientes } from '../sync.js'
 
+function mensajeDeResultado(resultado) {
+  if ((resultado.rechazados || 0) > 0) {
+    return `No se pudo enviar: ${resultado.ultimoErrorRechazo || 'el servidor rechazó el reporte'}. Revisa los datos e inténtalo de nuevo.`
+  }
+  if ((resultado.sincronizados || 0) > 0 && !resultado.fallidos) {
+    return 'Reporte enviado.'
+  }
+  if (resultado.esperandoServidor) {
+    return 'El servidor está despertando (puede tardar hasta un minuto). Tu reporte quedó guardado y se enviará automáticamente.'
+  }
+  if ((resultado.sincronizados || 0) > 0) {
+    return 'Reporte enviado. Otras acciones pendientes se reintentarán automáticamente.'
+  }
+  return 'Reporte guardado localmente — se reintentará.'
+}
+
 export default function NuevaSolicitudForm({ onEncolada }) {
   const [contenido, setContenido] = useState('')
   const [zona, setZona] = useState('')
@@ -21,7 +37,7 @@ export default function NuevaSolicitudForm({ onEncolada }) {
       if (navigator.onLine) {
         const resultado = await sincronizarPendientes()
         onEncolada()
-        setMensaje(resultado.sincronizados > 0 ? 'Reporte enviado.' : 'Reporte guardado localmente — se reintentará.')
+        setMensaje(mensajeDeResultado(resultado))
       } else {
         setMensaje('Reporte guardado localmente — se enviará cuando vuelva la conexión.')
       }

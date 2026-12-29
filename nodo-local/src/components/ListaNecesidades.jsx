@@ -44,11 +44,30 @@ export default function ListaNecesidades({ sesion, enLinea, onAccionEncolada }) 
     setMensaje(null)
     await db.encolarAccion('entrega', { centroId: sesion.centroId, categoria })
     onAccionEncolada()
+    const base = `Entrega de "${categoria}" registrada.`
     if (navigator.onLine) {
-      await sincronizarPendientes()
+      const resultado = await sincronizarPendientes()
       onAccionEncolada()
+      if ((resultado.rechazados || 0) > 0) {
+        setMensaje(
+          `No se pudo registrar la entrega: ${resultado.ultimoErrorRechazo || 'el servidor la rechazó'}.`,
+        )
+        return
+      }
+      if (resultado.esperandoServidor) {
+        setMensaje(
+          'El servidor está despertando (puede tardar hasta un minuto). La entrega quedó guardada y se enviará automáticamente.',
+        )
+        return
+      }
+      if (resultado.fallidos) {
+        setMensaje('La entrega quedó guardada localmente y se reintentará automáticamente.')
+        return
+      }
+      setMensaje(base)
+      return
     }
-    setMensaje(`Entrega de "${categoria}" registrada.`)
+    setMensaje(`${base} Se enviará cuando vuelva la conexión.`)
   }
 
   if (cargando) return <p>Cargando necesidades…</p>

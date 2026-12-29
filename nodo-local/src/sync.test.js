@@ -1,22 +1,54 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import * as db from './db.js'
 import * as api from './api.js'
-import { sincronizarPendientes } from './sync.js'
+import { sincronizarPendientes, calcularEsperaMs, ESPERA_BASE_MS, ESPERA_MAXIMA_MS } from './sync.js'
 
 vi.mock('./api.js')
+
+let ahora
+
+function errorHttp(status, mensaje = `HTTP ${status}`, extras = {}) {
+  const error = new Error(mensaje)
+  error.status = status
+  error.detalle = mensaje
+  error.transitorio = status === 429 || status === 408 || status >= 500
+  error.definitivo = !error.transitorio
+  return Object.assign(error, extras)
+}
 
 beforeEach(() => {
   globalThis.indexedDB = new IDBFactory()
   db._resetDbParaTests()
   vi.resetAllMocks()
+  ahora = 1_700_000_000_000
+  vi.spyOn(Date, 'now').mockImplementation(() => ahora)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('calcularEsperaMs', () => {
+  it('crece exponencialmente y tiene un tope', () => {
+    expect(calcularEsperaMs(1)).toBe(ESPERA_BASE_MS)
+    expect(calcularEsperaMs(2)).toBe(ESPERA_BASE_MS * 2)
+    expect(calcularEsperaMs(3)).toBe(ESPERA_BASE_MS * 4)
+    expect(calcularEsperaMs(20)).toBe(ESPERA_MAXIMA_MS)
+  })
+
+  it('respeta Retry-After cuando pide esperar más que el retroceso propio', () => {
+    expect(calcularEsperaMs(1, 90_000)).toBe(90_000)
+    expect(calcularEsperaMs(1, 1_000)).toBe(ESPERA_BASE_MS)
+  })
 })
 
 describe('sincronizarPendientes', () => {
   it('no hace nada si no hay pendientes', async () => {
     const resultado = await sincronizarPendientes()
-    expect(resultado).toEqual({ sincronizados: 0, fallidos: 0 })
+    expect(resultado).toMatchObject({ sincronizados: 0, fallidos: 0, rechazados: 0, temporales: 0 })
+    expect(resultado.proximoIntentoEn).toBeNull()
   })
 
   it('sincroniza un reporte pendiente y lo marca como sincronizado', async () => {
@@ -25,21 +57,109 @@ describe('sincronizarPendientes', () => {
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toEqual({ sincronizados: 1, fallidos: 0 })
+    expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
     expect(api.crearReporte).toHaveBeenCalledWith({ contenido: 'Sin agua potable' })
     expect(await db.listarPendientes()).toHaveLength(0)
   })
 
-  it('deja el reporte en estado error si la sincronización falla', async () => {
-    api.crearReporte.mockRejectedValue(new Error('500 Internal Server Error'))
+  it('conserva un fallo temporal (5xx), programa el reintento con espera creciente y respeta Retry-After', async () => {
+    api.crearReporte.mockRejectedValue(errorHttp(503, 'base de datos aún no lista', { retryAfterMs: 90_000 }))
     await db.encolarAccion('reporte', { contenido: 'test' })
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toEqual({ sincronizados: 0, fallidos: 1 })
+    expect(resultado).toMatchObject({
+      sincronizados: 0,
+      fallidos: 1,
+      temporales: 1,
+      rechazados: 0,
+      esperandoServidor: true,
+    })
     const pendientes = await db.listarPendientes()
+    expect(pendientes).toHaveLength(1)
     expect(pendientes[0].estado).toBe('error')
-    expect(pendientes[0].error).toContain('500')
+    expect(pendientes[0].error).toContain('base de datos')
+    expect(pendientes[0].intentos).toBe(1)
+    expect(pendientes[0].siguienteIntentoEn).toBe(ahora + 90_000)
+    expect(resultado.proximoIntentoEn).toBe(ahora + 90_000)
+  })
+
+  it('respeta Retry-After de un 429 y no sigue mandando la cola durante la pausa', async () => {
+    api.crearReporte.mockRejectedValue(errorHttp(429, 'demasiadas solicitudes', { retryAfterMs: 120_000 }))
+    await db.encolarAccion('reporte', { contenido: 'primero' })
+    await db.encolarAccion('reporte', { contenido: 'segundo' })
+
+    const resultado = await sincronizarPendientes()
+
+    expect(api.crearReporte).toHaveBeenCalledTimes(1)
+    expect(resultado).toMatchObject({ fallidos: 1, temporales: 1, omitidos: 1 })
+    const pendientes = await db.listarPendientes()
+    expect(pendientes).toHaveLength(2)
+    expect(pendientes.every((a) => a.siguienteIntentoEn === ahora + 120_000)).toBe(true)
+  })
+
+  it('aumenta la espera en cada fallo temporal consecutivo', async () => {
+    api.crearReporte.mockRejectedValue(errorHttp(500, '500 Internal Server Error'))
+    await db.encolarAccion('reporte', { contenido: 'test' })
+
+    await sincronizarPendientes()
+    expect((await db.listarPendientes())[0].siguienteIntentoEn).toBe(ahora + 30_000)
+
+    ahora += 30_000
+    await sincronizarPendientes()
+    const segundo = (await db.listarPendientes())[0]
+    expect(segundo.intentos).toBe(2)
+    expect(segundo.siguienteIntentoEn).toBe(ahora + 60_000)
+  })
+
+  it('conserva reportes si falla la red o se agota el tiempo de espera', async () => {
+    api.crearReporte.mockRejectedValueOnce(Object.assign(new Error('Failed to fetch'), { motivo: 'red' }))
+    await db.encolarAccion('reporte', { contenido: 'sin red' })
+
+    const red = await sincronizarPendientes()
+    expect(red).toMatchObject({ fallidos: 1, temporales: 1, rechazados: 0 })
+    expect(await db.listarPendientes()).toHaveLength(1)
+
+    ahora += 30_000
+    api.crearReporte.mockRejectedValueOnce(
+      Object.assign(new Error('El servidor tardó demasiado'), { motivo: 'timeout', transitorio: true }),
+    )
+    const timeout = await sincronizarPendientes()
+    expect(timeout).toMatchObject({ fallidos: 1, temporales: 1, esperandoServidor: true })
+    expect(await db.listarPendientes()).toHaveLength(1)
+  })
+
+  it('no reintenta un 4xx definitivo sin fin, lo deja visible y no bloquea al resto', async () => {
+    api.crearReporte
+      .mockRejectedValueOnce(errorHttp(400, 'El contenido es inválido'))
+      .mockResolvedValueOnce({ id: 2 })
+    await db.encolarAccion('reporte', { contenido: 'malo' })
+    await db.encolarAccion('reporte', { contenido: 'bueno' })
+
+    const resultado = await sincronizarPendientes()
+
+    expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 1, rechazados: 1, temporales: 0 })
+    expect(resultado.ultimoErrorRechazo).toBe('El contenido es inválido')
+    expect(await db.listarPendientes()).toHaveLength(0)
+    const rechazados = await db.listarRechazados()
+    expect(rechazados).toHaveLength(1)
+    expect(rechazados[0].error).toBe('El contenido es inválido')
+
+    await sincronizarPendientes()
+    expect(api.crearReporte).toHaveBeenCalledTimes(2)
+  })
+
+  it('un 404 en una entrega no bloquea las acciones siguientes', async () => {
+    await db.guardarSesion({ centroId: 1, idTerritorio: 'risaralda-pereira', token: 'jwt-123' })
+    api.registrarEntrega.mockRejectedValue(errorHttp(404, 'No hay solicitud pendiente'))
+    api.crearReporte.mockResolvedValue({ id: 3 })
+    await db.encolarAccion('entrega', { centroId: 1, categoria: 'agua' })
+    await db.encolarAccion('reporte', { contenido: 'sigue' })
+
+    const resultado = await sincronizarPendientes()
+
+    expect(resultado).toMatchObject({ sincronizados: 1, rechazados: 1 })
+    expect(await db.listarRechazados()).toHaveLength(1)
   })
 
   it('sincroniza una entrega usando el token de la sesión guardada', async () => {
@@ -49,7 +169,7 @@ describe('sincronizarPendientes', () => {
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toEqual({ sincronizados: 1, fallidos: 0 })
+    expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
     expect(api.registrarEntrega).toHaveBeenCalledWith(1, 'agua', 'jwt-123')
   })
 
@@ -59,28 +179,64 @@ describe('sincronizarPendientes', () => {
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toEqual({ sincronizados: 1, fallidos: 0 })
+    expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
     expect(api.crearColectivo).toHaveBeenCalledWith({ nombre: 'Voluntarios Cuba' })
   })
 
-  it('marca error en una entrega si no hay sesión activa', async () => {
+  it('deja visible una entrega si no hay sesión activa', async () => {
     await db.encolarAccion('entrega', { centroId: 1, categoria: 'agua' })
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toEqual({ sincronizados: 0, fallidos: 1 })
+    expect(resultado).toMatchObject({ sincronizados: 0, fallidos: 1, rechazados: 1 })
     expect(api.registrarEntrega).not.toHaveBeenCalled()
+    expect(await db.listarRechazados()).toHaveLength(1)
   })
 
-  it('reintenta acciones que quedaron en estado error', async () => {
-    api.crearReporte.mockRejectedValueOnce(new Error('sin red'))
+  it('reintenta acciones que quedaron en error solo cuando vence la espera', async () => {
+    api.crearReporte.mockRejectedValueOnce(errorHttp(500, '500 Internal Server Error'))
+    await db.encolarAccion('reporte', { contenido: 'test' })
+    await sincronizarPendientes()
+
+    const antesDeTiempo = await sincronizarPendientes()
+    expect(antesDeTiempo.omitidos).toBe(1)
+    expect(api.crearReporte).toHaveBeenCalledTimes(1)
+
+    ahora += ESPERA_BASE_MS
+    api.crearReporte.mockResolvedValueOnce({ id: 1 })
+    const segundoIntento = await sincronizarPendientes()
+
+    expect(segundoIntento).toMatchObject({ sincronizados: 1, fallidos: 0 })
+    expect(await db.listarPendientes()).toHaveLength(0)
+  })
+
+  it('el botón manual puede forzar el reintento sin esperar la espera', async () => {
+    api.crearReporte.mockRejectedValueOnce(errorHttp(500, '500 Internal Server Error'))
     await db.encolarAccion('reporte', { contenido: 'test' })
     await sincronizarPendientes()
 
     api.crearReporte.mockResolvedValueOnce({ id: 1 })
-    const segundoIntento = await sincronizarPendientes()
+    const forzado = await sincronizarPendientes({ forzar: true })
 
-    expect(segundoIntento).toEqual({ sincronizados: 1, fallidos: 0 })
-    expect(await db.listarPendientes()).toHaveLength(0)
+    expect(forzado).toMatchObject({ sincronizados: 1 })
+    expect(api.crearReporte).toHaveBeenCalledTimes(2)
+  })
+
+  it('no manda dos veces la misma acción si hay dos sincronizaciones concurrentes', async () => {
+    let resolver
+    api.crearReporte.mockReturnValue(
+      new Promise((resolve) => {
+        resolver = resolve
+      }),
+    )
+    await db.encolarAccion('reporte', { contenido: 'test' })
+
+    const primera = sincronizarPendientes()
+    const segunda = sincronizarPendientes()
+    resolver({ id: 1 })
+
+    const [r1, r2] = await Promise.all([primera, segunda])
+    expect(r1).toBe(r2)
+    expect(api.crearReporte).toHaveBeenCalledTimes(1)
   })
 })

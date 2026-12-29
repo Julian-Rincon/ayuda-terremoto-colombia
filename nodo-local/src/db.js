@@ -73,7 +73,10 @@ export async function encolarAccion(tipo, payload) {
     payload,
     estado: 'pendiente',
     error: null,
+    intentos: 0,
+    siguienteIntentoEn: null,
     creadoEn: new Date().toISOString(),
+    actualizadoEn: new Date().toISOString(),
   })
   return id
 }
@@ -90,16 +93,57 @@ export async function marcarSincronizado(id) {
   if (!accion) return
   accion.estado = 'sincronizado'
   accion.error = null
+  accion.siguienteIntentoEn = null
+  accion.actualizadoEn = new Date().toISOString()
   await db.put('outbox', accion)
 }
 
-export async function marcarError(id, mensaje) {
+// Error temporal: se conserva en la cola y se reintenta cuando venza
+// `siguienteIntentoEn` (espera creciente o Retry-After).
+export async function marcarError(id, mensaje, detalles = {}) {
   const db = await getDb()
   const accion = await db.get('outbox', id)
   if (!accion) return
   accion.estado = 'error'
   accion.error = mensaje
+  accion.intentos = detalles.intentos ?? (accion.intentos || 0) + 1
+  accion.siguienteIntentoEn = detalles.siguienteIntentoEn ?? null
+  accion.actualizadoEn = new Date().toISOString()
   await db.put('outbox', accion)
+}
+
+// Un 4xx definitivo no se reintenta solo: queda visible para que la persona
+// corrija el dato o descarte la acción.
+export async function marcarRechazado(id, mensaje) {
+  const db = await getDb()
+  const accion = await db.get('outbox', id)
+  if (!accion) return
+  accion.estado = 'rechazado'
+  accion.error = mensaje
+  accion.siguienteIntentoEn = null
+  accion.actualizadoEn = new Date().toISOString()
+  await db.put('outbox', accion)
+}
+
+export async function listarRechazados() {
+  const db = await getDb()
+  const todas = await db.getAll('outbox')
+  return todas.filter((accion) => accion.estado === 'rechazado')
+}
+
+export async function descartarAccion(id) {
+  const db = await getDb()
+  await db.delete('outbox', id)
+}
+
+export async function obtenerProximoIntento(ahora = Date.now()) {
+  const pendientes = await listarPendientes()
+  if (pendientes.length === 0) return null
+  return Math.min(
+    ...pendientes.map((accion) =>
+      typeof accion.siguienteIntentoEn === 'number' ? accion.siguienteIntentoEn : ahora,
+    ),
+  )
 }
 
 export async function contarPendientes() {

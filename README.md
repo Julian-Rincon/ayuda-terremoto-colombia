@@ -7,7 +7,8 @@
 
 Alojado en el tier gratis de Render — si nadie lo visita en 15 minutos se
 "duerme" y el primer request tarda ~30-50s en despertarlo. Es normal, no es
-que esté caído.
+que esté caído. La base de datos de producción está en Neon (plan Free); ver
+la [guía de Neon, respaldo y restauración](sistema-ayuda-nacional/docs/migracion-neon.md).
 
 Sistema de coordinación de ayuda humanitaria construido tras el terremoto de
 magnitud 7.4 con epicentro cerca de San José del Palmar (Chocó) que sacudió
@@ -166,7 +167,7 @@ dependencias de `requirements.txt` y `package-lock.json` de este commit.
 | [Conectar tu propio WhatsApp](sistema-ayuda-nacional/docs/whatsapp-meta.md) | Enchufar un número real de WhatsApp Business a tu despliegue |
 | [GeoServer + PostGIS](sistema-ayuda-nacional/docs/geoserver-postgis.md) | Publicar capas WMS/WFS para que otras entidades consuman los datos |
 | [Monitoreo y alertas](sistema-ayuda-nacional/docs/monitoreo.md) | Enterarse de que se cayó sin estar mirando el dashboard |
-| [Migración a Neon](sistema-ayuda-nacional/docs/migracion-neon.md) | Plan B de base de datos gratuita |
+| [Neon, respaldo y restauración](sistema-ayuda-nacional/docs/migracion-neon.md) | Conectar la base en Neon, respaldos cifrados y cómo restaurar |
 | [Pruebas de carga](sistema-ayuda-nacional/docs/pruebas-carga.md) | Cuánto aguanta el backend y dónde empieza a doler |
 | [Accesibilidad y PWA](nodo-local/docs/accesibilidad-pwa.md) | Navegación por teclado, contraste, instalación offline |
 | [Política de seguridad](SECURITY.md) | Reportar una vulnerabilidad y qué datos personales se manejan |

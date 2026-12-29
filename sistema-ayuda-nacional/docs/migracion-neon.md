@@ -1,66 +1,166 @@
-# Plan B de base de datos: migrar de Render Postgres a Neon
+# Base de datos en Neon, respaldo y restauración
+
+Guía vigente al **2026-12-29**.
 
 ## Por qué
 
-La base de datos actual en producción (`ayuda-terremoto-db`, creada por el
-blueprint de Render el 26 de agosto de 2026) está en el plan gratis de
-Render, que **expira 30 días después de creada** — se borra sola el **25 de
-septiembre de 2026** si no se hace nada antes.
+La base gratuita de Render (`ayuda-terremoto-db`) venció el **22/11/2026** y el
+sistema quedó caído. La base de producción pasa a **Neon Postgres** (plan
+Free), que es Postgres real y no tiene vencimiento por tiempo como la base
+gratuita de Render.
 
-[Neon](https://neon.tech) ofrece Postgres real (100% compatible, mismo
-motor) con un plan gratis que **no expira nunca**: no es una prueba con
-fecha límite. Si el proyecto queda sin uso, Neon solo apaga el cómputo
-(se reactiva solo en un par de cientos de milisegundos cuando alguien
-vuelve a usarlo) — nunca borra el proyecto ni los datos. No pide tarjeta.
-Límite: 0.5 GB de almacenamiento por proyecto, de sobra para este sistema
-(todo el contenido es texto — reportes, centros, colectivos — sin archivos
-ni imágenes).
+Mientras la base no está lista (o mientras el servicio de Render despierta),
+la API responde **503 JSON con `Retry-After`**. La PWA guarda los reportes y
+solicitudes en IndexedDB y los reintenta con espera creciente, y la sesión no
+se cierra por un 503.
 
-Fuente verificada directamente en la documentación oficial de Neon el 26 de
-agosto de 2026 (no en blogs de terceros), justo para no repetir la sorpresa
-que tuvimos con el límite de Render.
+## Cómo conectar Neon
 
-## Pasos
+La cadena de conexión es un secreto. **No la pegues en un chat, issue, PR ni
+commit**: va directamente al panel de Render y a los secretos de GitHub.
 
-### 1. Crear la cuenta y el proyecto en Neon (~2 minutos, sin tarjeta)
+### 1. Crear el proyecto en Neon
 
-1. Entra a [neon.tech](https://neon.tech) y regístrate con GitHub o Google.
-2. Al crear el primer proyecto, ponle un nombre (ej. `ayuda-terremoto`) y
-   elegí una región cercana (`us-east` o similar — no es crítico, la
-   latencia extra es mínima para este uso).
-3. Neon te muestra una **connection string** que empieza con
-   `postgresql://...` — cópiala completa. Esa es la única credencial que
-   necesitas.
+1. Entra a [neon.tech](https://neon.tech) y crea un proyecto (por ejemplo
+   `ayuda-terremoto`) en una región cercana.
+2. En el panel del proyecto, copia la **connection string** que empieza por
+   `postgresql://`. Neon puede mostrar una cadena con `-pooler` en el host
+   (conexión pooled) o la directa; para el respaldo y la restauración siempre
+   se usa la directa (ver abajo).
 
-### 2. Pasarme la connection string
+### 2. Configurar Render
 
-Cuando la tengas, compartímela (en el chat está bien, o si preferís más
-cuidado, guardala en un archivo y decime la ruta). Con eso yo hago:
+En el servicio `ayuda-terremoto-nacional` de Render:
 
-- Actualizar `render.yaml`: cambiar `DATABASE_URL` de `fromDatabase`
-  (apuntando a la base de Render) a `sync: false` (secreto manual, mismo
-  patrón que ya usa `GROQ_API_KEY`), y quitar el bloque `databases:` que
-  ya no hace falta.
-- Configurar `DATABASE_URL` en el servicio backend de Render (vía la API,
-  con la connection string de Neon) para que apunte a la base nueva.
-- Disparar un redeploy y confirmar en vivo que el backend arranca bien,
-  siembra los 33 departamentos, y responde correctamente — igual que se
-  verificó hoy con la base de Render.
-- Actualizar este documento y el README del backend para reflejar el
-  cambio.
+1. Entra a **Environment** y edita la variable `DATABASE_URL`.
+2. Pega ahí la connection string de Neon y guarda los cambios.
+3. Revisa que el despliegue arranque y que la API cree las tablas y siembre
+   los 33 departamentos al iniciar. El blueprint ya declara `DATABASE_URL`
+   con `sync: false` (secreto manual), no como base gestionada por Render.
+4. Confirma el estado con los dos endpoints de salud:
+   - `GET /vivo`: responde 200 sin tocar la base (solo proceso vivo).
+   - `GET /salud`: consulta la base; responde 200 si todo está bien y 503 con
+     el detalle si la base no contesta.
 
-### 3. Qué pasa con la base vieja de Render
+### 3. Configurar los secretos y variables de GitHub
 
-No hace falta borrarla a mano — se va a borrar sola el 25 de septiembre de
-2026 por su propia política de expiración. Una vez migrado a Neon, esa
-fecha deja de importar.
+En **Settings → Secrets and variables → Actions** del repositorio:
 
-## Nota sobre respaldo (más allá de "cuál base uso")
+- **Secret `DATABASE_URL`**: la misma connection string de Neon. La usa el
+  workflow de respaldo `.github/workflows/respaldo.yml`. Es un secreto: no se
+  imprime ni se sube al artefacto.
+- **Variable `RESPALDO_CLAVE_PUBLICA`**: la clave pública de `age` (empieza
+  por `age1...`) con la que se cifra cada respaldo. Sin esta variable el
+  workflow falla y no sube nada.
+- **Variable opcional `PG_CLIENT_VERSION`**: versión mayor del cliente de
+  Postgres para el respaldo; por defecto `17` (se instala desde el
+  repositorio oficial PGDG). Debe ser igual o superior a la versión mayor
+  del servidor. Para Neon hoy alcanza con 17.
+- **Variable opcional `API_URL`**: URL del despliegue para el monitoreo; por
+  defecto `https://ayuda-terremoto-nacional.onrender.com`.
 
-Migrar a Neon resuelve "que no se caiga por expirar", pero no reemplaza un
-respaldo real de los datos (reportes, centros verificados, etc.) si algo
-sale mal en cualquiera de los dos proveedores. Si en el futuro hay tiempo,
-vale la pena automatizar un `pg_dump` periódico (ej. una GitHub Action
-semanal) que guarde una copia — no es urgente mientras el sistema tenga
-poco tráfico, pero si empieza a haber coordinadores reales dependiendo de
-los datos, conviene no dejarlo para después.
+Para generar un par de llaves de `age` en tu máquina:
+
+```bash
+age-keygen -o respaldo-age.txt
+# Guarda el archivo privado fuera del repositorio.
+# Copia la línea "public key: age1..." a la variable RESPALDO_CLAVE_PUBLICA.
+```
+
+La clave privada no se guarda en GitHub: solo se usa al restaurar, en tu
+máquina o en un entorno seguro.
+
+## Respaldo diario y manual
+
+`.github/workflows/respaldo.yml` corre todos los días a las 04:00 UTC y
+también se puede lanzar a mano desde **Actions → Respaldo de la base de datos
+→ Run workflow**.
+
+Qué hace y qué garantiza:
+
+- Instala `postgresql-client-${PG_CLIENT_VERSION}` desde el repositorio
+  oficial PGDG y `age`.
+- Toma `pg_dump --format=custom` usando el secreto `DATABASE_URL`. Si la
+  dirección trae `-pooler`, lo quita para usar la conexión directa, como
+  recomienda Neon para volcados.
+- Verifica que el volcado no esté vacío y que `pg_restore --list` lo pueda
+  leer antes de cifrarlo.
+- Cifra el volcado con `age` hacia `RESPALDO_CLAVE_PUBLICA` y borra el
+  volcado en claro.
+- Sube **solo el archivo cifrado** como artefacto de GitHub Actions, con
+  retención de **30 días**.
+- Si falta la clave pública, falta `DATABASE_URL`, el volcado queda vacío o
+  no se puede leer, el flujo falla y no sube nada.
+- El repositorio es público: el workflow nunca imprime la cadena de conexión
+  ni el contenido de la base, y se niega a subir un respaldo sin cifrar.
+
+## Cómo restaurar
+
+Necesitas `age`, `psql` y `pg_restore` (cliente de la misma versión mayor o
+superior que el servidor). Descarga el artefacto cifrado desde la ejecución
+del workflow en GitHub Actions y ejecuta:
+
+```bash
+RESPALDO_CLAVE_PRIVADA="AGE-SECRET-KEY-1..." \
+  scripts/restaurar.sh respaldo-20261229T040000Z.dump.age \
+  "postgresql://usuario:clave@host.neon.tech/neondb?sslmode=require"
+```
+
+También puedes pasar la identidad con un archivo:
+
+```bash
+scripts/restaurar.sh respaldo.dump.age "postgresql://..." \
+  --identidad /ruta/al/respaldo-age.txt
+```
+
+Comportamiento de `scripts/restaurar.sh`:
+
+- Descifra con `age` y verifica el resultado con `pg_restore --list` antes de
+  tocar la base destino.
+- Quita `-pooler` de la dirección destino, si aparece, para usar la conexión
+  directa de Neon.
+- **Se niega a restaurar si la base destino ya tiene datos** (alguna tabla con
+  filas), salvo que se pase `--forzar`.
+- Restaura con `pg_restore --clean --if-exists --single-transaction`, sin
+  dueños ni privilegios. Si falla, la transacción no deja cambios a medias.
+- Nunca imprime la cadena de conexión.
+
+Con `--forzar` se reemplazan los objetos existentes en la base destino: úsalo
+solo si es intencional y después de confirmar que el respaldo es el correcto.
+
+## Límites del plan Free de Neon
+
+Verificado en [neon.com/docs/introduction/plans](https://neon.com/docs/introduction/plans)
+el **2026-12-29** (la página indica última actualización 2026-12-23):
+
+| Límite | Plan Free |
+|---|---|
+| Costo | $0/mes |
+| Proyectos | 100 |
+| Ramas por proyecto | 10 |
+| Cómputo | 100 CU-hours por proyecto y mes |
+| Autoscaling | Hasta 2 CU (≈8 GB de RAM) |
+| Scale to zero | A los 5 minutos de inactividad (no se puede desactivar) |
+| Almacenamiento Postgres | 1 GB por proyecto, hasta 20 GB en total por cuenta |
+| Transferencia de red pública | 5 GB por proyecto y mes |
+| Restore instantáneo (historial) | Hasta 6 horas, máximo 1 GB de cambios por proyecto |
+| Snapshots manuales | 1 |
+| Retención de métricas | 1 día |
+
+Los límites se aplican por proyecto. Según la documentación de Neon, al
+agotar la cuota de cómputo o de red el proyecto se suspende hasta el mes
+siguiente o hasta subir de plan, y al llenarse el almacenamiento fallan las
+escrituras; no se borran los datos por esos límites. Para este sistema (texto
+y coordenadas, sin archivos ni imágenes) 1 GB de almacenamiento sobra de
+lejos.
+
+## Límites y advertencias del respaldo
+
+- Los artefactos de GitHub Actions se conservan **30 días**. No reemplazan un
+  respaldo externo de largo plazo; si hace falta guardar más tiempo, descarga
+  y archiva los `.dump.age` en un lugar seguro.
+- El restore instantáneo de Neon en Free solo cubre 6 horas hacia atrás.
+- Un respaldo descargado sigue cifrado con tu clave pública de `age`; sin la
+  clave privada correspondiente no se puede restaurar.
+- El workflow no imprime errores crudos de `pg_dump` para no filtrar el host
+  de la base en los logs públicos.

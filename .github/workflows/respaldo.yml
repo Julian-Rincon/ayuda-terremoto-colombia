@@ -1,0 +1,112 @@
+name: Respaldo de la base de datos
+
+# Volcado diario (y manual) de la base en Neon. El repositorio es público, así
+# que el artefacto solo se sube cifrado con age y nunca se imprime la cadena de
+# conexión. Si falta la clave, el volcado está vacío o no se puede leer con
+# pg_restore, el flujo falla antes de subir nada.
+on:
+  schedule:
+    - cron: '0 4 * * *'  # diario a las 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: respaldo-base-datos
+  cancel-in-progress: false
+
+jobs:
+  respaldo:
+    name: Volcado cifrado de Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Versión del cliente de Postgres (igual o mayor que la del servidor).
+      # Se puede cambiar con la variable de repositorio PG_CLIENT_VERSION.
+      PG_CLIENT_VERSION: ${{ vars.PG_CLIENT_VERSION || '17' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Instalar cliente de Postgres desde PGDG y age
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "postgresql-client-${PG_CLIENT_VERSION}" age
+          pg_dump --version
+          pg_restore --version
+          age --version
+
+      - name: Volcar, verificar y cifrar
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESPALDO_CLAVE_PUBLICA: ${{ vars.RESPALDO_CLAVE_PUBLICA }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "${RESPALDO_CLAVE_PUBLICA:-}" ]; then
+            echo "::error::Falta la variable de repositorio RESPALDO_CLAVE_PUBLICA (clave pública de age). No se genera un respaldo sin cifrar."
+            exit 1
+          fi
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::error::Falta el secreto DATABASE_URL."
+            exit 1
+          fi
+
+          mkdir -p respaldo
+          # Neon recomienda la conexión directa para pg_dump; el hostname del
+          # pooler trae "-pooler". Se quita sin imprimir nunca la dirección.
+          url_directa="${DATABASE_URL//-pooler/}"
+
+          volcado="respaldo/respaldo.dump"
+          if ! pg_dump --format=custom --no-owner --no-privileges \
+            --file="$volcado" --dbname="$url_directa" 2>"respaldo/pg_dump.err"; then
+            # El stderr de pg_dump puede incluir el host: no se imprime.
+            echo "::error::pg_dump falló. No se imprime el detalle para no exponer la dirección de la base."
+            exit 1
+          fi
+          rm -f respaldo/pg_dump.err
+
+          if [ ! -s "$volcado" ]; then
+            echo "::error::El volcado quedó vacío; no se sube nada."
+            exit 1
+          fi
+
+          if ! pg_restore --list "$volcado" >/dev/null 2>&1; then
+            echo "::error::El volcado no se puede leer con pg_restore (corrupto o incompleto); no se sube nada."
+            exit 1
+          fi
+
+          archivo_cifrado="respaldo/respaldo-$(date -u +%Y%m%dT%H%M%SZ).dump.age"
+          if ! age --encrypt --recipient "$RESPALDO_CLAVE_PUBLICA" --output "$archivo_cifrado" "$volcado"; then
+            echo "::error::No se pudo cifrar el respaldo con age; no se sube nada."
+            exit 1
+          fi
+          rm -f "$volcado"
+
+          if [ ! -s "$archivo_cifrado" ]; then
+            echo "::error::El archivo cifrado quedó vacío; no se sube nada."
+            exit 1
+          fi
+
+          echo "RESPALDO_ARCHIVO=$archivo_cifrado" >> "$GITHUB_ENV"
+          echo "Respaldo cifrado listo: $archivo_cifrado"
+
+      - name: Subir artefacto cifrado
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: respaldo-base-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RESPALDO_ARCHIVO }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

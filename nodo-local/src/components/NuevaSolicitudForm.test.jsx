@@ -117,4 +117,43 @@ describe('NuevaSolicitudForm', () => {
 
     expect(await screen.findByText('Reporte guardado localmente — se reintentará.')).toBeInTheDocument()
   })
+
+  it('si el servidor está despertando, lo dice claro y conserva el reporte', async () => {
+    enLinea(true)
+    sincronizarPendientes.mockResolvedValue({
+      sincronizados: 0,
+      fallidos: 1,
+      temporales: 1,
+      rechazados: 0,
+      esperandoServidor: true,
+    })
+    const user = userEvent.setup()
+    render(<NuevaSolicitudForm onEncolada={vi.fn()} />)
+
+    await user.type(screen.getByLabelText(/descripción/i), 'Sin agua potable')
+    await user.click(screen.getByRole('button', { name: /registrar/i }))
+
+    expect(
+      await screen.findByText(/El servidor está despertando.*quedó guardado y se enviará automáticamente/i),
+    ).toBeInTheDocument()
+  })
+
+  it('si el servidor rechaza el reporte (4xx), muestra el motivo para que la persona lo corrija', async () => {
+    enLinea(true)
+    sincronizarPendientes.mockResolvedValue({
+      sincronizados: 0,
+      fallidos: 1,
+      temporales: 0,
+      rechazados: 1,
+      esperandoServidor: false,
+      ultimoErrorRechazo: 'El contenido es inválido',
+    })
+    const user = userEvent.setup()
+    render(<NuevaSolicitudForm onEncolada={vi.fn()} />)
+
+    await user.type(screen.getByLabelText(/descripción/i), 'Sin agua potable')
+    await user.click(screen.getByRole('button', { name: /registrar/i }))
+
+    expect(await screen.findByText(/No se pudo enviar: El contenido es inválido/i)).toBeInTheDocument()
+  })
 })
