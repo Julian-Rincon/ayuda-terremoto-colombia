@@ -1,20 +1,114 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
-async function solicitar(ruta, opciones = {}) {
-  const resp = await fetch(`${API_BASE_URL}${ruta}`, {
-    ...opciones,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(opciones.headers || {}),
-    },
-  })
-  if (!resp.ok) {
-    const cuerpo = await resp.text().catch(() => '')
-    const error = new Error(`${resp.status} ${resp.statusText}: ${cuerpo}`)
-    error.status = resp.status // quien llama distingue "credenciales muertas" de "se cayó la red"
-    throw error
+// El tier gratis de Render duerme el proceso y puede tardar ~50 s en
+// despertarlo. Un timeout menor convertiría un despertar normal en fallo.
+export const TIMEOUT_PETICION_MS = 75_000
+
+// Retry-After puede venir en segundos o como fecha HTTP (RFC 9110).
+export function leerRetryAfter(valor, ahora = Date.now()) {
+  if (valor == null) return null
+  const texto = String(valor).trim()
+  if (!texto) return null
+  if (/^\d+(\.\d+)?$/.test(texto)) {
+    const segundos = Number(texto)
+    if (!Number.isFinite(segundos)) return null
+    return Math.max(0, Math.round(segundos * 1000))
   }
-  return resp.json()
+  const fecha = Date.parse(texto)
+  if (Number.isNaN(fecha)) return null
+  return Math.max(0, fecha - ahora)
+}
+
+function extraerDetalle(texto) {
+  if (!texto) return ''
+  try {
+    const datos = JSON.parse(texto)
+    if (typeof datos.detail === 'string') return datos.detail
+    if (Array.isArray(datos.detail)) {
+      return datos.detail
+        .map((item) => item?.msg || JSON.stringify(item))
+        .filter(Boolean)
+        .join('; ')
+    }
+    if (datos.detail && typeof datos.detail === 'object') {
+      return datos.detail.mensaje || datos.detail.estado || JSON.stringify(datos.detail)
+    }
+    if (typeof datos.mensaje === 'string') return datos.mensaje
+  } catch {
+    // El cuerpo no era JSON: se usa tal cual como detalle.
+  }
+  return texto
+}
+
+function errorHttp(status, statusText, cuerpo, headers) {
+  const error = new Error(`${status} ${statusText}: ${cuerpo}`)
+  error.status = status
+  error.esHttp = true
+  error.transitorio = status === 429 || status === 408 || status >= 500
+  error.definitivo = !error.transitorio
+  error.retryAfterMs = leerRetryAfter(headers?.get?.('Retry-After'))
+  if (status === 503) error.servidorDespertando = true
+  error.detalle = extraerDetalle(cuerpo) || statusText || ''
+  return error
+}
+
+function errorDeTransporte(mensaje, motivo, causa) {
+  const error = new Error(mensaje)
+  error.motivo = motivo
+  error.transitorio = true
+  error.definitivo = false
+  error.causa = causa
+  return error
+}
+
+async function solicitar(ruta, opciones = {}) {
+  const { timeoutMs = TIMEOUT_PETICION_MS, signal: signalExterna, headers: cabeceras = {}, ...opcionesFetch } = opciones
+  const controlador = new AbortController()
+  let vencioPorTiempo = false
+  let temporizador
+
+  const abortarPorExterno = () => controlador.abort()
+  if (signalExterna) {
+    if (signalExterna.aborted) controlador.abort()
+    else signalExterna.addEventListener('abort', abortarPorExterno, { once: true })
+  }
+
+  temporizador = setTimeout(() => {
+    vencioPorTiempo = true
+    controlador.abort()
+  }, timeoutMs)
+
+  try {
+    const resp = await fetch(`${API_BASE_URL}${ruta}`, {
+      ...opcionesFetch,
+      headers: {
+        'Content-Type': 'application/json',
+        ...cabeceras,
+      },
+      signal: controlador.signal,
+    })
+
+    if (!resp.ok) {
+      const cuerpo = await resp.text().catch(() => '')
+      throw errorHttp(resp.status, resp.statusText, cuerpo, resp.headers)
+    }
+    return await resp.json()
+  } catch (error) {
+    if (error?.esHttp) throw error
+    if (vencioPorTiempo || error?.name === 'AbortError') {
+      throw errorDeTransporte(
+        vencioPorTiempo
+          ? 'El servidor tardó demasiado en responder. Puede estar despertando; se reintentará.'
+          : 'La solicitud fue cancelada.',
+        vencioPorTiempo ? 'timeout' : 'cancelada',
+        error,
+      )
+    }
+    throw errorDeTransporte('No se pudo conectar con el servidor. Revisa la conexión e inténtalo de nuevo.', 'red', error)
+  } finally {
+    clearTimeout(temporizador)
+    signalExterna?.removeEventListener?.('abort', abortarPorExterno)
+  }
 }
 
 export function listarCentros() {
@@ -43,17 +137,24 @@ export function obtenerNecesidades(centroId) {
   return solicitar(`/api/v1/centros/${centroId}/necesidades`)
 }
 
-export function crearReporte(payload) {
+// La misma clave en cada reintento permite al servidor reconocer una acción que
+// ya guardó aunque la respuesta se haya perdido.
+function cabeceraClave(clave) {
+  return clave ? { 'Idempotency-Key': clave } : {}
+}
+
+export function crearReporte(payload, clave) {
   return solicitar('/api/v1/reportes', {
     method: 'POST',
+    headers: cabeceraClave(clave),
     body: JSON.stringify(payload),
   })
 }
 
-export function registrarEntrega(centroId, categoria, token) {
+export function registrarEntrega(centroId, categoria, token, clave) {
   return solicitar(`/api/v1/centros/${centroId}/entregas`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, ...cabeceraClave(clave) },
     body: JSON.stringify({ categoria }),
   })
 }
@@ -66,9 +167,10 @@ export function obtenerResumenNacional() {
   return solicitar('/api/v1/resumen')
 }
 
-export function crearColectivo(payload) {
+export function crearColectivo(payload, clave) {
   return solicitar('/api/v1/colectivos', {
     method: 'POST',
+    headers: cabeceraClave(clave),
     body: JSON.stringify(payload),
   })
 }

@@ -7,6 +7,17 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base
 
+
+@pytest.fixture(autouse=True)
+def _limpiar_memoria_usgs():
+    """El recuerdo en memoria de ids de USGS no debe filtrar entre pruebas."""
+    from app.integrations import usgs
+
+    usgs.reiniciar_procesados()
+    yield
+    usgs.reiniciar_procesados()
+
+
 # Por defecto los tests corren contra SQLite en memoria (rápido, sin
 # dependencias). Si se exporta DATABASE_URL apuntando a un Postgres real
 # (ej. `DATABASE_URL=postgresql://postgres:test@localhost:5433/ayuda_test`),

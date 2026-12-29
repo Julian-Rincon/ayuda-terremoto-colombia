@@ -78,6 +78,41 @@ describe('outbox', () => {
     expect(pendientes[0].error).toBe('sin conexión')
   })
 
+  it('marcarRechazado lo saca de pendientes y lo deja visible aparte', async () => {
+    const id = await db.encolarAccion('reporte', { contenido: 'malo' })
+    await db.marcarRechazado(id, '400 Bad Request')
+
+    expect(await db.listarPendientes()).toHaveLength(0)
+    const rechazados = await db.listarRechazados()
+    expect(rechazados).toHaveLength(1)
+    expect(rechazados[0].estado).toBe('rechazado')
+    expect(rechazados[0].error).toBe('400 Bad Request')
+  })
+
+  it('guarda intentos y siguienteIntentoEn al marcar un error temporal', async () => {
+    const id = await db.encolarAccion('reporte', { contenido: 'test' })
+    await db.marcarError(id, '503', { intentos: 2, siguienteIntentoEn: 12345 })
+
+    const pendientes = await db.listarPendientes()
+    expect(pendientes[0].intentos).toBe(2)
+    expect(pendientes[0].siguienteIntentoEn).toBe(12345)
+  })
+
+  it('descartarAccion elimina la acción rechazada', async () => {
+    const id = await db.encolarAccion('reporte', { contenido: 'malo' })
+    await db.marcarRechazado(id, '400')
+    await db.descartarAccion(id)
+    expect(await db.listarRechazados()).toHaveLength(0)
+  })
+
+  it('obtenerProximoIntento devuelve el mínimo de la cola', async () => {
+    const a = await db.encolarAccion('reporte', { contenido: 'a' })
+    const b = await db.encolarAccion('reporte', { contenido: 'b' })
+    await db.marcarError(a, '503', { intentos: 1, siguienteIntentoEn: 5000 })
+    await db.marcarError(b, '503', { intentos: 1, siguienteIntentoEn: 3000 })
+    expect(await db.obtenerProximoIntento(1000)).toBe(3000)
+  })
+
   it('contarPendientes cuenta pendientes y en error, no los sincronizados', async () => {
     const id1 = await db.encolarAccion('reporte', {})
     const id2 = await db.encolarAccion('reporte', {})

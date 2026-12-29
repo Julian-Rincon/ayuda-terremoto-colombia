@@ -84,6 +84,10 @@ class SolicitudOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class EntregaCreate(BaseModel):
+    categoria: CategoriaNecesidad
+
+
 class NecesidadesCentro(BaseModel):
     centro_id: int
     pendientes_por_categoria: dict[str, int]

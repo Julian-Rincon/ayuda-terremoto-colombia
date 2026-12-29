@@ -18,11 +18,17 @@ y nunca con contacto inventado.
 """
 import os
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from . import auth
 from .colombia import DEPARTAMENTOS_COLOMBIA
 from .models import CentroLocal, Colectivo, NodoCredencial, TipoColectivo
+from .migraciones import limitar_esperas
+
+# Distinta de la clave de migraciones: la semilla también se serializa en
+# Postgres para que dos instancias arrancando a la vez no inserten duplicados.
+CLAVE_BLOQUEO_SEMILLA = 744126002
 
 CENTROS_SEED = [
     {
@@ -86,47 +92,91 @@ COLECTIVOS_OFICIALES_SEED = [
 ]
 
 
-def _crear_centro_con_credencial(db: Session, secreto_hash: str, **kwargs) -> CentroLocal:
-    centro = CentroLocal(**kwargs)
-    db.add(centro)
-    db.commit()
-    db.refresh(centro)
-
-    credencial = NodoCredencial(centro_id=centro.id, secreto_hash=secreto_hash)
-    db.add(credencial)
-    db.commit()
-    return centro
+def bloquear_semilla(db: Session) -> None:
+    """Serializa la semilla entre procesos en Postgres (lock de transacción)."""
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:clave)"),
+            {"clave": CLAVE_BLOQUEO_SEMILLA},
+        )
 
 
 def sembrar_datos_iniciales(db: Session) -> None:
-    if db.query(CentroLocal).first():
-        return
+    """
+    Deja la semilla completa en una sola transacción.
 
-    secreto_inicial = os.getenv("NODOS_SECRETO_INICIAL", "cambia-esto-en-produccion")
-    # El mismo secreto se usa para los 33 centros — se hashea una sola vez
-    # (bcrypt es deliberadamente lento) en vez de una vez por centro.
-    secreto_hash = auth.hash_secreto(secreto_inicial)
+    Si ya hay centros/colectivos (por ejemplo de un arranque anterior cortado
+    a la mitad), completa solo lo que falta. Nunca modifica registros
+    existentes: un coordinador pudo activar un centro o cambiar su contacto,
+    y la semilla no debe pisar ese trabajo.
+    """
+    try:
+        # El lock se toma antes de leer: si otro proceso está sembrando, este
+        # espera a que confirme y luego ve los registros ya insertados.
+        limitar_esperas(db.connection())
+        bloquear_semilla(db)
 
-    ids_ya_sembrados = set()
-    for item in CENTROS_SEED:
-        _crear_centro_con_credencial(db, secreto_hash, **item)
-        ids_ya_sembrados.add(item["id_territorio"])
+        existentes = {
+            c.id_territorio: c for c in db.query(CentroLocal).all()
+        }
+        centros_con_credencial = {
+            centro_id for (centro_id,) in db.query(NodoCredencial.centro_id).all()
+        }
+        colectivos_existentes = {
+            nombre for (nombre,) in db.query(Colectivo.nombre).all()
+        }
 
-    for depto in DEPARTAMENTOS_COLOMBIA:
-        if depto["id_territorio"] in ids_ya_sembrados:
-            continue
-        _crear_centro_con_credencial(
-            db, secreto_hash,
-            id_territorio=depto["id_territorio"],
-            nombre=depto["nombre"],
-            departamento=depto["nombre"],
-            contacto=None,
-            contacto_verificado=False,
-            activo=False,
-            lat=depto["lat"],
-            lon=depto["lon"],
-        )
+        centros_a_crear = []
+        ids_planificados = set(existentes)
+        for item in CENTROS_SEED:
+            if item["id_territorio"] not in ids_planificados:
+                centros_a_crear.append(dict(item))
+                ids_planificados.add(item["id_territorio"])
+        for depto in DEPARTAMENTOS_COLOMBIA:
+            if depto["id_territorio"] in ids_planificados:
+                continue
+            centros_a_crear.append({
+                "id_territorio": depto["id_territorio"],
+                "nombre": depto["nombre"],
+                "departamento": depto["nombre"],
+                "contacto": None,
+                "contacto_verificado": False,
+                "activo": False,
+                "lat": depto["lat"],
+                "lon": depto["lon"],
+            })
 
-    for item in COLECTIVOS_OFICIALES_SEED:
-        db.add(Colectivo(**item))
-    db.commit()
+        centros_sin_credencial = [
+            c for c in existentes.values() if c.id not in centros_con_credencial
+        ]
+        colectivos_a_crear = [
+            item for item in COLECTIVOS_OFICIALES_SEED
+            if item["nombre"] not in colectivos_existentes
+        ]
+
+        necesita_hash = bool(centros_a_crear or centros_sin_credencial)
+        secreto_hash = None
+        if necesita_hash:
+            secreto_inicial = os.getenv("NODOS_SECRETO_INICIAL", "cambia-esto-en-produccion")
+            # El mismo secreto se usa para los 33 centros — se hashea una sola
+            # vez (bcrypt es deliberadamente lento), y solo si hace falta.
+            secreto_hash = auth.hash_secreto(secreto_inicial)
+
+        for item in centros_a_crear:
+            centro = CentroLocal(**item)
+            db.add(centro)
+            db.flush()  # asigna id sin confirmar la transacción
+            db.add(NodoCredencial(centro_id=centro.id, secreto_hash=secreto_hash))
+
+        for centro in centros_sin_credencial:
+            db.add(NodoCredencial(centro_id=centro.id, secreto_hash=secreto_hash))
+
+        for item in colectivos_a_crear:
+            db.add(Colectivo(**item))
+
+        # Un solo commit: o queda completa la semilla o no queda nada de este
+        # intento, nunca un estado a medias.
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise

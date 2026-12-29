@@ -52,10 +52,13 @@ export async function asegurarSesionVigente(sesion) {
     await db.guardarSesion(renovada)
     return renovada
   } catch (error) {
-    if (error.status === 401) {
+    // Solo un rechazo explícito del refresh (401) invalida la sesión. Un 503
+    // (base no lista o servidor despertando), 429, 5xx o caída de red se
+    // conserva tal cual para reintentar después.
+    if (error?.status === 401) {
       await db.borrarSesion()
       return null
     }
-    return actual // caída de red: se reintenta en la próxima oportunidad
+    return actual
   }
 }

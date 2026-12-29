@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
 
 const TIPOS = [
   { valor: 'voluntariado', etiqueta: 'Voluntariado general' },
@@ -27,7 +27,7 @@ export default function RegistrarColectivo() {
     setEnviando(true)
     setMensaje(null)
     try {
-      await db.encolarAccion('colectivo', {
+      const id = await db.encolarAccion('colectivo', {
         nombre,
         tipo,
         zona_cobertura: zonaCobertura || null,
@@ -39,12 +39,28 @@ export default function RegistrarColectivo() {
       setContacto('')
       setDescripcion('')
 
+      const gracias =
+        'Gracias por registrarte. Un coordinador va a confirmar tus datos antes de que aparezcas disponible — así nos aseguramos de que nadie se haga pasar por ayuda legítima.'
       if (navigator.onLine) {
-        await sincronizarPendientes()
+        const resultado = await enviarAccion(id)
+        if ((resultado.rechazados || 0) > 0) {
+          setMensaje(
+            `No se pudo enviar el registro: ${resultado.ultimoErrorRechazo || 'el servidor lo rechazó'}. Revisa los datos e inténtalo de nuevo.`,
+          )
+          return
+        }
+        if (resultado.esperandoServidor) {
+          setMensaje(
+            'El servidor está despertando (puede tardar hasta un minuto). Tu registro quedó guardado y se enviará automáticamente.',
+          )
+          return
+        }
+        if (resultado.fallidos) {
+          setMensaje('Tu registro quedó guardado localmente y se reintentará automáticamente.')
+          return
+        }
       }
-      setMensaje(
-        'Gracias por registrarte. Un coordinador va a confirmar tus datos antes de que aparezcas disponible — así nos aseguramos de que nadie se haga pasar por ayuda legítima.',
-      )
+      setMensaje(gracias)
     } finally {
       setEnviando(false)
     }

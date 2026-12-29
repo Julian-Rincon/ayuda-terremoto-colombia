@@ -84,6 +84,33 @@ describe('asegurarSesionVigente', () => {
     expect(await db.obtenerSesion()).toBeNull()
   })
 
+  it('conserva la sesión ante un 503 del servidor (despertando o sin base)', async () => {
+    const error = new Error('503 Service Unavailable')
+    error.status = 503
+    error.transitorio = true
+    api.refrescarToken.mockRejectedValue(error)
+    const token = tokenFalso(60)
+    await db.guardarSesion({ centroId: 1, idTerritorio: 'risaralda-pereira', token, refreshToken: 'r1' })
+
+    const resultado = await asegurarSesionVigente()
+
+    expect(resultado.token).toBe(token)
+    expect(await db.obtenerSesion()).not.toBeNull()
+  })
+
+  it.each([429, 500, 502, 504])('conserva la sesión ante un error temporal %i', async (status) => {
+    const error = new Error(`${status} temporal`)
+    error.status = status
+    api.refrescarToken.mockRejectedValue(error)
+    const token = tokenFalso(60)
+    await db.guardarSesion({ centroId: 1, idTerritorio: 'risaralda-pereira', token, refreshToken: 'r1' })
+
+    const resultado = await asegurarSesionVigente()
+
+    expect(resultado.token).toBe(token)
+    expect(await db.obtenerSesion()).not.toBeNull()
+  })
+
   it('conserva la sesión si el refresco falla por red', async () => {
     api.refrescarToken.mockRejectedValue(new Error('Failed to fetch'))
     const token = tokenFalso(60)

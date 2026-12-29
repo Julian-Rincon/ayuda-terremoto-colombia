@@ -37,16 +37,38 @@ Nada se escribe directo a la red: primero al dispositivo, después al Nodo
 Central. Por eso una entrega registrada en un sitio sin cobertura no se
 pierde — espera.
 
-Todo lo que el usuario hace (registrar un reporte, marcar una entrega) se
+Todo lo que el usuario hace (registrar un reporte, marcar una entrega o
+registrar un colectivo, tanto en el panel como en el portal público) se
 escribe primero en **IndexedDB local** (`src/db.js`, cola `outbox`), nunca
 directo a la red. Después, si hay conexión, se intenta sincronizar de
-inmediato (`src/sync.js`); si falla o no hay red, la acción queda marcada
-`pendiente` (o `error`, con el motivo) y se reintenta:
+inmediato (`src/sync.js`); si falla o no hay red, la acción se conserva y se
+reintenta:
 
-- automáticamente cuando el navegador dispara el evento `online`,
-- o manualmente con el botón "Sincronizar ahora".
+- automáticamente cuando el navegador dispara el evento `online`, cuando
+  vence la espera programada o cada vez que la pestaña sigue abierta,
+- o manualmente con el botón "Sincronizar ahora" (que fuerza el intento).
 
+Los fallos temporales (sin red, timeout de 75 s, 429, 5xx o un 503 porque la
+base todavía no está lista o Render está despertando) se conservan y se
+reintentan con espera creciente (30 s, 60 s, ... hasta 15 min) respetando el
+encabezado `Retry-After`. Un 503 **nunca** cierra la sesión. Cuando el servidor
+está despertando, la UI lo dice claro en vez de dar el envío por perdido.
+
+Los 4xx definitivos (por ejemplo un 400 de validación) no se reintentan sin
+fin ni bloquean al resto de la cola: quedan en estado `rechazado`, visibles
+para la persona con el motivo, y se pueden descartar. La sincronización es
+single-flight para que dos disparadores no manden la misma acción a la vez.
 Ninguna acción se pierde por quedarse sin señal a mitad de una entrega.
+
+**Duplicados al reintentar:** la API actual no tiene una clave de
+idempotencia por acción (`POST /api/v1/reportes`, `/colectivos` y
+`/entregas` crean o completan sin recordar el id del cliente). El motor local
+evita duplicados en fallos conocidos (no reenvía tras 2xx, no reintenta 4xx y
+serializa envíos), y los reportes marcados como posible duplicado los señala
+el backend para revisión humana, pero si una respuesta 2xx se pierde por
+timeout después de que el servidor ya procesó la acción, un reintento podría
+duplicarla. Para cerrarlo del todo haría falta que la API acepte una clave de
+idempotencia y devuelva el mismo resultado al repetirla.
 
 La sesión (JWT del centro, obtenido de `POST /api/v1/auth/token` en el Nodo
 Central) también se guarda en IndexedDB — se necesita conexión para el login
@@ -56,10 +78,10 @@ su sesión.
 El token de acceso dura 12 horas y un turno de coordinación puede durar más,
 así que el login también entrega un **token de refresco** (30 días) y
 `src/sesion.js` renueva el acceso solo: al recuperar conexión, cada 30
-minutos, y antes de vaciar la cola offline. Un fallo de red nunca cierra la
-sesión — solo la cierra un rechazo explícito del backend. Nadie debería
-tener que volver a escribir el secreto del territorio a mitad de una
-entrega.
+minutos, y antes de vaciar la cola offline. Un fallo de red, un 503, un 429
+o un 5xx nunca cierra la sesión — solo la cierra un rechazo explícito del
+backend (401). Nadie debería tener que volver a escribir el secreto del
+territorio a mitad de una entrega.
 
 ## Levantar en local
 
@@ -92,17 +114,19 @@ hoy tienen datos reales) — el secreto es el valor de
 npm test
 ```
 
-39 tests con Vitest en 5 archivos:
+95 tests con Vitest en 10 archivos:
 
-- **Lógica offline** (18 tests, la base histórica de esta app): cola de
-  salida (`db.test.js`, 11) y motor de sincronización con reintentos
-  (`sync.test.js`, 7, incluye reportes, entregas y registro de colectivos),
-  usando `fake-indexeddb` para simular IndexedDB en Node sin necesitar un
+- **Lógica offline, cliente HTTP y utilidades** (61 tests, 5 archivos): cola
+  de salida (`db.test.js`, 15), motor de sincronización con reintentos,
+  backoff, Retry-After y 4xx (`sync.test.js`, 16), cliente HTTP con timeout
+  de 75 s y clasificación de errores (`api.test.js`, 8), renovación de sesión
+  sin cerrarla ante 503/429/5xx/red (`sesion.test.js`, 16) y capas WMS
+  (`capasWms.test.js`, 6), usando `fake-indexeddb` para IndexedDB en Node sin
   navegador real.
-- **Componentes React** (21 tests, con Testing Library): `Login.test.jsx`
-  (6, login y manejo de credenciales inválidas), `NuevaSolicitudForm.test.jsx`
-  (7, validación y envío del formulario reusado por reportar/coordinador) y
-  `EstadoConexion.test.jsx` (8, indicador de conexión y estado del outbox).
+- **Componentes React** (34 tests, 5 archivos, con Testing Library):
+  `Login.test.jsx` (10), `NuevaSolicitudForm.test.jsx` (9),
+  `ReportarPublico.test.jsx` (2), `EstadoConexion.test.jsx` (8) y
+  `ListaMapaAccesible.test.jsx` (5).
 
 **Nota honesta:** sigue sin haber verificación visual en un navegador real
 más allá de lo que cubren estos tests — se validó manualmente que
@@ -210,8 +234,11 @@ recibe, no del que despacha.
 
 ## Limitaciones conocidas
 
-- Si el JWT expira mientras el centro está offline, las entregas encoladas
-  quedarán en estado `error` hasta volver a iniciar sesión con conexión —
-  no hay renovación automática de token todavía.
+- Si una respuesta 2xx se pierde por un timeout después de que el backend ya
+  procesó la acción, el reintento puede duplicarla: la API todavía no acepta
+  una clave de idempotencia por acción (ver arriba).
 - El service worker de la PWA (ver arriba) solo cachea el shell estático de
   la app — la primera carga sigue necesitando conexión, igual que antes.
+- Si el JWT expira mientras el centro está offline y el refresco falla, las
+  entregas quedan visibles como rechazadas hasta volver a iniciar sesión;
+  los reportes y colectivos públicos no dependen de sesión.

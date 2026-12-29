@@ -1,6 +1,19 @@
 import { useState } from 'react'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
+
+function mensajeDeResultado(resultado) {
+  if ((resultado.rechazados || 0) > 0) {
+    return `No se pudo enviar: ${resultado.ultimoErrorRechazo || 'el servidor rechazó el reporte'}. Revisa los datos e inténtalo de nuevo.`
+  }
+  if ((resultado.sincronizados || 0) > 0 && !resultado.fallidos) {
+    return 'Reporte enviado.'
+  }
+  if (resultado.esperandoServidor) {
+    return 'El servidor está despertando (puede tardar hasta un minuto). Tu reporte quedó guardado y se enviará automáticamente.'
+  }
+  return 'Reporte guardado localmente — se reintentará.'
+}
 
 export default function NuevaSolicitudForm({ onEncolada }) {
   const [contenido, setContenido] = useState('')
@@ -13,15 +26,15 @@ export default function NuevaSolicitudForm({ onEncolada }) {
     setEnviando(true)
     setMensaje(null)
     try {
-      await db.encolarAccion('reporte', { contenido, zona: zona || null, canal: 'manual' })
+      const id = await db.encolarAccion('reporte', { contenido, zona: zona || null, canal: 'manual' })
       setContenido('')
       setZona('')
       onEncolada()
 
       if (navigator.onLine) {
-        const resultado = await sincronizarPendientes()
+        const resultado = await enviarAccion(id)
         onEncolada()
-        setMensaje(resultado.sincronizados > 0 ? 'Reporte enviado.' : 'Reporte guardado localmente — se reintentará.')
+        setMensaje(mensajeDeResultado(resultado))
       } else {
         setMensaje('Reporte guardado localmente — se enviará cuando vuelva la conexión.')
       }

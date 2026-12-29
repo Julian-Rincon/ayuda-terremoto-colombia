@@ -4,13 +4,15 @@ credenciales: la API es pública y gratuita.
 """
 import asyncio
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 import httpx
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import auth, models
-from ..database import SessionLocal
+from ..database import SessionLocal, esta_base_lista
 from ..websocket_manager import manager
 from . import geocoding
 
@@ -29,14 +31,78 @@ MAGNITUD_UMBRAL_EMERGENCIA = 6.0
 # feed (2.5) para no crear un centro por cada temblor apenas perceptible.
 MAGNITUD_UMBRAL_AUTO_SOPORTE = 4.0
 INTERVALO_SEGUNDOS = 60
+TIEMPO_ESPERA_HTTP = httpx.Timeout(10.0, connect=5.0)
+
+# Tope de ids recordados en memoria: el feed es de las últimas horas y no
+# hace falta crecer sin límite durante días de proceso encendido.
+MAX_PROCESADOS = 1000
+_procesados: "OrderedDict[str, None]" = OrderedDict()
 
 # Bounding box aproximado de Colombia continental
 COLOMBIA_LAT_MIN, COLOMBIA_LAT_MAX = -4.3, 13.5
 COLOMBIA_LON_MIN, COLOMBIA_LON_MAX = -82.0, -66.8
 
 
+def reiniciar_procesados() -> None:
+    """Vacía el recuerdo en memoria (útil en pruebas y reinicios lógicos)."""
+    _procesados.clear()
+
+
+def _ya_procesado(id_externo: str) -> bool:
+    return id_externo in _procesados
+
+
+def _recordar_procesado(id_externo: str) -> None:
+    if id_externo in _procesados:
+        del _procesados[id_externo]
+    _procesados[id_externo] = None
+    while len(_procesados) > MAX_PROCESADOS:
+        _procesados.popitem(last=False)
+
+
 def _esta_en_colombia(lon: float, lat: float) -> bool:
     return COLOMBIA_LON_MIN <= lon <= COLOMBIA_LON_MAX and COLOMBIA_LAT_MIN <= lat <= COLOMBIA_LAT_MAX
+
+
+def _extraer_datos(feature: dict) -> dict | None:
+    """Valida y normaliza una feature; None si no es un sismo relevante de Colombia."""
+    props = feature.get("properties", {})
+    geom = feature.get("geometry", {})
+    coords = geom.get("coordinates", [None, None, None])
+    if len(coords) < 2 or coords[0] is None or coords[1] is None:
+        return None
+
+    lon, lat = coords[0], coords[1]
+    profundidad = coords[2] if len(coords) > 2 else None
+    id_externo = feature.get("id")
+    magnitud = props.get("mag")
+
+    if not id_externo or magnitud is None:
+        return None
+    if not _esta_en_colombia(lon, lat):
+        return None
+
+    marca_tiempo = (
+        datetime.fromtimestamp(props["time"] / 1000, tz=timezone.utc)
+        if props.get("time") else datetime.now(timezone.utc)
+    )
+    return {
+        "id_externo": id_externo,
+        "magnitud": magnitud,
+        "profundidad": profundidad,
+        "lat": lat,
+        "lon": lon,
+        "lugar": props.get("place"),
+        "timestamp": marca_tiempo,
+    }
+
+
+async def _descargar_features() -> list[dict]:
+    async with httpx.AsyncClient(timeout=TIEMPO_ESPERA_HTTP) as client:
+        resp = await client.get(USGS_FEED_URL)
+        resp.raise_for_status()
+        data = resp.json()
+    return data.get("features", [])
 
 
 async def _activar_centro_para_zona(db: Session, lat: float, lon: float) -> "models.CentroLocal | None":
@@ -100,47 +166,68 @@ async def _activar_centro_para_zona(db: Session, lat: float, lon: float) -> "mod
     return centro
 
 
-async def _procesar_eventos(db: Session, features: list[dict]) -> list["models.EventoSismico"]:
-    activados = []
-    for feature in features:
-        props = feature.get("properties", {})
-        geom = feature.get("geometry", {})
-        coords = geom.get("coordinates", [None, None, None])
-        if len(coords) < 2 or coords[0] is None or coords[1] is None:
-            continue
-
-        lon, lat = coords[0], coords[1]
-        profundidad = coords[2] if len(coords) > 2 else None
-        id_externo = feature.get("id")
-        magnitud = props.get("mag")
-
-        if not id_externo or magnitud is None:
-            continue
-        if not _esta_en_colombia(lon, lat):
-            continue
-        if db.query(models.EventoSismico).filter_by(id_externo=id_externo).first():
-            continue
-
-        activar = magnitud >= MAGNITUD_UMBRAL_EMERGENCIA
-        marca_tiempo = (
-            datetime.fromtimestamp(props["time"] / 1000, tz=timezone.utc)
-            if props.get("time") else datetime.now(timezone.utc)
-        )
-
-        evento = models.EventoSismico(
-            id_externo=id_externo,
-            magnitud=magnitud,
-            profundidad=profundidad,
-            lat=lat,
-            lon=lon,
-            lugar=props.get("place"),
-            fuente="usgs",
-            timestamp=marca_tiempo,
-            activo_modo_emergencia=activar,
-        )
+def _guardar_evento(db: Session, evento: "models.EventoSismico") -> "models.EventoSismico | None":
+    """
+    Inserta un evento. Si otra instancia insertó el mismo id_externo en
+    paralelo, el unique constraint dispara IntegrityError: se hace rollback y
+    se devuelve None en vez de tumbar el ciclo.
+    """
+    try:
         db.add(evento)
         db.commit()
         db.refresh(evento)
+        return evento
+    except IntegrityError:
+        db.rollback()
+        existente = (
+            db.query(models.EventoSismico)
+            .filter_by(id_externo=evento.id_externo)
+            .first()
+        )
+        if existente is not None:
+            logger.info("Evento sísmico %s ya guardado por otro proceso", evento.id_externo)
+            return None
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+async def _procesar_eventos(db: Session, features: list[dict]) -> list["models.EventoSismico"]:
+    activados = []
+    for feature in features:
+        datos = _extraer_datos(feature)
+        if datos is None:
+            continue
+
+        id_externo = datos["id_externo"]
+        if _ya_procesado(id_externo):
+            continue
+
+        if db.query(models.EventoSismico).filter_by(id_externo=id_externo).first():
+            _recordar_procesado(id_externo)
+            continue
+
+        activar = datos["magnitud"] >= MAGNITUD_UMBRAL_EMERGENCIA
+        evento = models.EventoSismico(
+            id_externo=id_externo,
+            magnitud=datos["magnitud"],
+            profundidad=datos["profundidad"],
+            lat=datos["lat"],
+            lon=datos["lon"],
+            lugar=datos["lugar"],
+            fuente="usgs",
+            timestamp=datos["timestamp"],
+            activo_modo_emergencia=activar,
+        )
+        guardado = _guardar_evento(db, evento)
+        if guardado is None:
+            _recordar_procesado(id_externo)
+            continue
+        evento = guardado
+        # Solo se recuerda después de que el commit salió bien: si falla, el
+        # próximo ciclo lo vuelve a intentar.
+        _recordar_procesado(id_externo)
 
         if activar:
             await manager.broadcast("modo_emergencia_activado", {
@@ -149,8 +236,8 @@ async def _procesar_eventos(db: Session, features: list[dict]) -> list["models.E
                 "lugar": evento.lugar,
             })
 
-        if magnitud >= MAGNITUD_UMBRAL_AUTO_SOPORTE:
-            centro_activado = await _activar_centro_para_zona(db, lat, lon)
+        if datos["magnitud"] >= MAGNITUD_UMBRAL_AUTO_SOPORTE:
+            centro_activado = await _activar_centro_para_zona(db, datos["lat"], datos["lon"])
             if centro_activado is not None:
                 await manager.broadcast("centro_activado", {
                     "id_territorio": centro_activado.id_territorio,
@@ -163,21 +250,73 @@ async def _procesar_eventos(db: Session, features: list[dict]) -> list["models.E
 
 async def escuchar_usgs_una_vez(db: Session) -> list["models.EventoSismico"]:
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(USGS_FEED_URL)
-            resp.raise_for_status()
-            data = resp.json()
-        return await _procesar_eventos(db, data.get("features", []))
+        features = await _descargar_features()
+        return await _procesar_eventos(db, features)
+    except Exception:
+        logger.exception("Fallo consultando el feed de USGS, se reintenta en el próximo ciclo")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return []
+
+
+async def _ciclo_usgs() -> list["models.EventoSismico"]:
+    """
+    Un ciclo del feed. Primero consulta la red sin tocar la base; si no hay
+    eventos de Colombia que no estén en memoria, no abre sesión ni consulta
+    Postgres (Neon cobra cupo por cómputo y se despierta con cada consulta).
+    """
+    try:
+        features = await _descargar_features()
     except Exception:
         logger.exception("Fallo consultando el feed de USGS, se reintenta en el próximo ciclo")
         return []
 
+    pendientes = []
+    for feature in features:
+        datos = _extraer_datos(feature)
+        if datos is not None and not _ya_procesado(datos["id_externo"]):
+            pendientes.append(feature)
+    if not pendientes:
+        return []
+    if not esta_base_lista():
+        # Antes de la semilla, un sismo crearía un centro con las coordenadas
+        # del epicentro. No se recuerda: el próximo ciclo lo procesa.
+        return []
+
+    db = None
+    try:
+        # La creación de la sesión va dentro del try: también puede fallar
+        # (pool agotado, configuración) y el ciclo no debe morir por eso.
+        db = SessionLocal()
+        return await _procesar_eventos(db, pendientes)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Fallo procesando eventos sísmicos, se reintenta en el próximo ciclo")
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        return []
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
 
 async def escuchar_usgs_loop():
     while True:
-        db = SessionLocal()
         try:
-            await escuchar_usgs_una_vez(db)
-        finally:
-            db.close()
+            await _ciclo_usgs()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Cualquier fallo inesperado (incluso fuera de la consulta) se
+            # registra y el ciclo siguiente sigue vivo.
+            logger.exception("Ciclo de USGS falló, se reintenta en el próximo ciclo")
         await asyncio.sleep(INTERVALO_SEGUNDOS)

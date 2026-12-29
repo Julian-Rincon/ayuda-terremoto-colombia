@@ -1,4 +1,4 @@
-# Sistema de Ayuda Nacional — Nodo Central
+# Réplica — Nodo Central
 
 Backend del **Nodo Central** de la arquitectura híbrida descrita en
 [`planoidea.md`](../planoidea.md): coordina reportes ciudadanos (WhatsApp,
@@ -136,15 +136,20 @@ Abre `http://localhost:8000/docs` — Swagger UI interactivo, prueba todo desde 
 `DATABASE_URL` decide el motor — mismo código, sin ramas por engine. Por
 defecto (sin configurar nada) usa SQLite local, para que levantar el
 proyecto no dependa de tener Postgres instalado. En producción (Render) se
-usa Postgres real, gestionado por el blueprint (`render.yaml`, bloque
-`databases:`), conectado al backend vía `fromDatabase`.
+usa Postgres real en **Neon** (plan Free), conectado mediante la variable
+secreta `DATABASE_URL` configurada en el dashboard de Render (`render.yaml`
+la declara con `sync: false`). La base gratuita de Render venció el
+22/11/2026; la guía vigente de conexión, respaldo cifrado y restauración
+está en [`docs/migracion-neon.md`](docs/migracion-neon.md). Mientras la base
+no está lista, la API responde 503 JSON con `Retry-After` y la PWA reintenta
+sin perder los reportes.
 
 Esto no es una preferencia cosmética: en el free tier de Render el disco es
 efímero — el proceso se duerme por inactividad y, al despertar, el disco se
 reinicia desde cero. Con SQLite (un archivo en ese disco) eso significa
 **perder todos los datos sembrados cada vez que el servicio despierta**,
-confirmado en producción real. Postgres gestionado por Render no comparte
-ese disco efímero, así que sobrevive a los ciclos de sueño/despertar.
+confirmado en producción real. Postgres en Neon no comparte ese disco
+efímero, así que sobrevive a los ciclos de sueño/despertar.
 
 Para probar contra Postgres real en local (recomendado antes de tocar
 `app/models.py` o `app/database.py`):
@@ -194,6 +199,7 @@ pasa igual contra SQLite y contra Postgres 16 real.
 | POST | `/api/v1/centros/{id}/entregas` | Marcar una solicitud como entregada (requiere JWT del centro) |
 | POST | `/api/v1/auth/token` | Login de un centro local (`id_territorio` + secreto → token de acceso + token de refresco) |
 | POST | `/api/v1/auth/refrescar` | Cambiar un token de refresco vigente por un par nuevo, sin volver a pedir el secreto |
+| GET | `/vivo` | Proceso vivo sin tocar la base: 200 aunque la base no esté lista |
 | GET | `/salud` | Chequeo para monitoreo externo: consulta la base y responde 503 si no contesta ([guía](docs/monitoreo.md)) |
 | POST | `/api/v1/reportes` | Crear reporte manual/web (clasificación automática) |
 | GET | `/api/v1/reportes?verificado=false` | Cola de verificación |
@@ -338,12 +344,12 @@ URL pública ni contra una base real). Resumen:
   ICDE/SNIGRD — este build usa lat/lon simples, suficiente para el pipeline,
   el mapa y los exports, pero no un servidor geoespacial real.
 - ~~Migrar de SQLite a Postgres antes de cualquier volumen de producción
-  real~~ — resuelto y **ya desplegado en producción** (26 de agosto de
-  2026): el blueprint de Render sincronizó solo, creó la base gestionada y
-  el backend real ya corre sobre Postgres, confirmado en vivo contra
-  `https://ayuda-terremoto-nacional.onrender.com`.
-  - **Pendiente real, con fecha:** el plan `free` de Postgres en Render
-    expira/se elimina a los 30 días de creado — se borra sola el **25 de
-    septiembre de 2026** si no se hace nada antes. Plan B ya definido y
-    documentado en [`docs/migracion-neon.md`](docs/migracion-neon.md):
-    mover la base a Neon, que sí es gratis sin fecha de expiración.
+  real~~ — resuelto: el backend corre sobre Postgres real en producción.
+  - **Base de datos actual:** la base gratuita de Render
+    (`ayuda-terremoto-db`) venció el **22/11/2026** y el sistema quedó
+    caído. La base de producción pasa a **Neon** (plan Free, sin vencimiento
+    por tiempo). La connection string va directamente a la variable
+    `DATABASE_URL` de Render y al secreto `DATABASE_URL` de GitHub para el
+    respaldo cifrado; nunca se pega en un chat, issue o commit. Guía
+    vigente, límites del plan y restauración:
+    [`docs/migracion-neon.md`](docs/migracion-neon.md).

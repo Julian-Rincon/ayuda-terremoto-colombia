@@ -1,23 +1,26 @@
 import asyncio
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import List, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
-from . import auth, dedup, models, pipeline, schemas, seed_data
+from . import auth, dedup, models, pipeline, schemas
 from .ai_helper import clasificar_reporte, generar_resumen_necesidades, generar_resumen_sismico
+from .arranque import preparar_base_con_reintentos
 from .config_checks import advertir_configuracion_parcial_whatsapp, verificar_secretos_de_produccion
-from .database import Base, engine, get_db
+from .database import BaseNoDisponible, engine, get_db
 from .hxl_export import generar_sitrep_hxl
 from .integrations import usgs, whatsapp
 from .integrations.ushahidi import sincronizar_ushahidi
@@ -25,10 +28,13 @@ from .rate_limit import limiter
 from .tiempo import ahora_utc
 from .websocket_manager import manager
 
+logger = logging.getLogger("principal")
+
+# Los secretos de producción se revisan al importar: si están mal, el proceso
+# no debe arrancar. La base, en cambio, NO se toca al importar: se prepara en
+# segundo plano dentro del lifespan (Neon puede estar despierta o no).
 verificar_secretos_de_produccion()
 advertir_configuracion_parcial_whatsapp()
-
-Base.metadata.create_all(bind=engine)
 
 ALERTA_SEGURIDAD = (
     "Este sistema NO maneja donaciones ni pagos. Para donar dinero, use "
@@ -38,34 +44,82 @@ ALERTA_SEGURIDAD = (
     "voluntario, damnificado o para un subsidio."
 )
 
+_tarea_base: Optional[asyncio.Task] = None
 _tarea_usgs: Optional[asyncio.Task] = None
 _INICIADO_EN = time.time()
+
+RETRY_AFTER_SEGUNDOS = 5
+MENSAJE_BASE_NO_DISPONIBLE = (
+    "La base de datos no está disponible en este momento. "
+    "Intenta de nuevo en unos segundos."
+)
 
 
 @asynccontextmanager
 async def ciclo_de_vida(_app: FastAPI):
     """
     Arranque y apagado del servicio. Reemplaza a @app.on_event, deprecado en
-    FastAPI: con un solo bloque queda a la vista que la tarea que se lanza al
-    arrancar es exactamente la que se cancela al apagar.
+    FastAPI: con un solo bloque queda a la vista que las tareas que se lanzan
+    al arrancar son exactamente las que se cancelan y esperan al apagar.
+
+    La base se prepara en segundo plano: el arranque no se cae si Neon tarda
+    o está apagada, y mientras tanto /vivo sigue respondiendo.
     """
-    global _tarea_usgs
-    db = next(get_db())
-    seed_data.sembrar_datos_iniciales(db)
+    global _tarea_base, _tarea_usgs
+    _tarea_base = asyncio.create_task(preparar_base_con_reintentos())
     _tarea_usgs = asyncio.create_task(usgs.escuchar_usgs_loop())
 
-    yield
-
-    if _tarea_usgs:
-        _tarea_usgs.cancel()
+    try:
+        yield
+    finally:
+        tareas = [t for t in (_tarea_base, _tarea_usgs) if t is not None]
+        for tarea in tareas:
+            tarea.cancel()
+        if tareas:
+            await asyncio.gather(*tareas, return_exceptions=True)
+        _tarea_base = None
+        _tarea_usgs = None
+        engine.dispose()
 
 
 app = FastAPI(
     lifespan=ciclo_de_vida,
-    title="Sistema de Ayuda Nacional — Nodo Central",
+    title="Réplica — Nodo Central",
     description="Coordinación de reportes ciudadanos y centros territoriales. Terremoto Colombia, agosto 2026. No maneja pagos.",
-    version="0.1.0",
+    version="1.0.0",
 )
+
+
+def _respuesta_base_no_disponible(detalle) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": detalle},
+        headers={"Retry-After": str(RETRY_AFTER_SEGUNDOS)},
+    )
+
+
+async def _manejar_base_no_disponible(request: Request, error: Exception):
+    # No se expone la URL de conexión ni el detalle interno: solo un mensaje
+    # claro para la PWA y el tiempo sugerido antes de reintentar.
+    if request.url.path == "/salud":
+        estado = schemas.EstadoSalud(
+            estado="degradado",
+            base_de_datos="sin conexión",
+            version=app.version,
+            segundos_activo=int(time.time() - _INICIADO_EN),
+        )
+        return _respuesta_base_no_disponible(estado.model_dump())
+    logger.error("Base de datos no disponible (%s)", type(error).__name__)
+    return _respuesta_base_no_disponible(MENSAJE_BASE_NO_DISPONIBLE)
+
+
+for _tipo_error_base in (
+    BaseNoDisponible,
+    OperationalError,
+    InterfaceError,
+    PoolTimeoutError,
+):
+    app.add_exception_handler(_tipo_error_base, _manejar_base_no_disponible)
 
 app.add_middleware(
     CORSMiddleware,
@@ -81,18 +135,28 @@ app.add_middleware(SlowAPIMiddleware)
 @app.get("/")
 def root():
     return {
-        "servicio": "Sistema de Ayuda Nacional — Nodo Central",
+        "servicio": "Réplica — Nodo Central",
         "alcance": "Terremoto Colombia, 10 de agosto de 2026 — coordinación nacional",
         "alerta_seguridad": ALERTA_SEGURIDAD,
     }
 
 
+@app.get("/vivo")
+def vivo():
+    """
+    Liveness puro: responde 200 mientras el proceso esté arriba, sin tocar la
+    base. Render lo consulta cada pocos segundos; si usara /salud, despertaría
+    Neon constantemente y gastaría el cupo mensual de cómputo gratis.
+    """
+    return {"estado": "vivo"}
+
+
 @app.get("/salud", response_model=schemas.EstadoSalud)
 def salud(db: Session = Depends(get_db)):
     """
-    Chequeo para monitoreo externo (UptimeRobot, Better Stack, el health check
-    de Render). Toca la base real: si la consulta falla responde 503, que es lo
-    que un monitor necesita para avisar en vez de ver un 200 vacío.
+    Chequeo para monitoreo externo (UptimeRobot, Better Stack). Toca la base
+    real: si la consulta falla responde 503, que es lo que un monitor necesita
+    para avisar en vez de ver un 200 vacío.
     """
     try:
         db.execute(text("SELECT 1"))
@@ -107,7 +171,11 @@ def salud(db: Session = Depends(get_db)):
         segundos_activo=int(time.time() - _INICIADO_EN),
     )
     if not base_ok:
-        raise HTTPException(503, estado.model_dump())
+        raise HTTPException(
+            503,
+            estado.model_dump(),
+            headers={"Retry-After": str(RETRY_AFTER_SEGUNDOS)},
+        )
     return estado
 
 
@@ -226,31 +294,71 @@ def resumen_necesidades_ia(centro_id: int, db: Session = Depends(get_db)):
     )
 
 
+# Cabecera opcional: los clientes viejos o externos siguen funcionando sin ella.
+ClaveIdempotencia = Header(default=None, alias="Idempotency-Key", min_length=8, max_length=64)
+
+
+def _ya_registrado(db: Session, columna, clave: Optional[str]):
+    """Devuelve lo que ya creó esta misma clave, o None si es una acción nueva."""
+    if clave is None:
+        return None
+    return db.query(columna.class_).filter(columna == clave).first()
+
+
+def _guardar_una_vez(db: Session, objeto, columna, clave: Optional[str]):
+    """
+    Confirma los cambios. Si otra petición con la misma clave ganó la carrera,
+    devuelve su registro. El segundo valor indica si se guardó algo nuevo.
+    """
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        previo = _ya_registrado(db, columna, clave)
+        if previo is None:
+            raise
+        return previo, False
+    db.refresh(objeto)
+    return objeto, True
+
+
 @app.post("/api/v1/centros/{centro_id}/entregas", response_model=schemas.SolicitudOut)
 def registrar_entrega(
     centro_id: int,
-    payload: dict,
+    payload: schemas.EntregaCreate,
     db: Session = Depends(get_db),
     identidad: dict = Depends(auth.requerir_centro_autenticado),
+    clave: Optional[str] = ClaveIdempotencia,
 ):
     if identidad["centro_id"] != centro_id:
         raise HTTPException(403, "El token no corresponde a este centro")
+
+    previa = _ya_registrado(db, models.Solicitud.clave_entrega, clave)
+    if previa:
+        if previa.centro_id != centro_id:
+            raise HTTPException(409, "Esa clave ya se usó en otro centro")
+        return previa
 
     solicitud = (
         db.query(models.Solicitud)
         .filter(
             models.Solicitud.centro_id == centro_id,
-            models.Solicitud.categoria == payload["categoria"],
+            models.Solicitud.categoria == payload.categoria,
             models.Solicitud.estado == models.EstadoSolicitud.pendiente,
         )
+        .order_by(models.Solicitud.creado_en, models.Solicitud.id)
+        # Dos entregas a la vez no deben cerrar la misma solicitud.
+        .with_for_update(skip_locked=True)
         .first()
     )
     if not solicitud:
         raise HTTPException(404, "No hay una solicitud pendiente de esa categoría para este centro")
 
     solicitud.estado = models.EstadoSolicitud.completada
-    db.commit()
-    db.refresh(solicitud)
+    solicitud.clave_entrega = clave
+    solicitud, _ = _guardar_una_vez(db, solicitud, models.Solicitud.clave_entrega, clave)
+    if solicitud.centro_id != centro_id:
+        raise HTTPException(409, "Esa clave ya se usó en otro centro")
     return solicitud
 
 
@@ -301,7 +409,11 @@ def _emitir_tokens(centro: models.CentroLocal) -> schemas.TokenOut:
 
 @app.post("/api/v1/reportes", response_model=schemas.ReporteCiudadanoOut)
 @limiter.limit("10/minute")
-async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudadanoCreate, db: Session = Depends(get_db)):
+async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudadanoCreate, db: Session = Depends(get_db), clave: Optional[str] = ClaveIdempotencia):
+    previo = _ya_registrado(db, models.ReporteCiudadano.clave_idempotencia, clave)
+    if previo:
+        return previo
+
     clasificacion = clasificar_reporte(payload.contenido)
     reporte = models.ReporteCiudadano(
         canal=payload.canal,
@@ -313,11 +425,13 @@ async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudada
         lat=payload.lat,
         lon=payload.lon,
         zona=payload.zona,
+        clave_idempotencia=clave,
     )
     dedup.marcar_posible_duplicado(db, reporte)
     db.add(reporte)
-    db.commit()
-    db.refresh(reporte)
+    reporte, es_nuevo = _guardar_una_vez(db, reporte, models.ReporteCiudadano.clave_idempotencia, clave)
+    if not es_nuevo:
+        return reporte
     await manager.broadcast("nuevo_reporte", schemas.ReporteCiudadanoOut.model_validate(reporte).model_dump())
     return reporte
 
@@ -513,16 +627,21 @@ async def actualizar_estado_envio(envio_id: int, payload: schemas.EnvioEstadoUpd
 
 @app.post("/api/v1/colectivos", response_model=schemas.ColectivoOut)
 @limiter.limit("10/minute")
-async def crear_colectivo(request: Request, payload: schemas.ColectivoCreate, db: Session = Depends(get_db)):
+async def crear_colectivo(request: Request, payload: schemas.ColectivoCreate, db: Session = Depends(get_db), clave: Optional[str] = ClaveIdempotencia):
     """
     Registro público, sin autenticación: cualquier voluntario o colectivo
     puede anotarse. Nace sin verificar — nunca aparece como disponible ni
     se le puede asignar nada hasta que un humano coordinador lo confirme.
     """
-    colectivo = models.Colectivo(**payload.model_dump())
+    previo = _ya_registrado(db, models.Colectivo.clave_idempotencia, clave)
+    if previo:
+        return previo
+
+    colectivo = models.Colectivo(**payload.model_dump(), clave_idempotencia=clave)
     db.add(colectivo)
-    db.commit()
-    db.refresh(colectivo)
+    colectivo, es_nuevo = _guardar_una_vez(db, colectivo, models.Colectivo.clave_idempotencia, clave)
+    if not es_nuevo:
+        return colectivo
     await manager.broadcast("nuevo_colectivo", schemas.ColectivoOut.model_validate(colectivo).model_dump())
     return colectivo
 
@@ -669,4 +788,6 @@ async def websocket_endpoint(websocket: WebSocket):
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)

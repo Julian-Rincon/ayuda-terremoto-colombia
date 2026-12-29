@@ -16,8 +16,8 @@ export default defineConfig({
       includeAssets: ['icons/favicon-16.png', 'icons/favicon-32.png', 'icons/apple-touch-icon.png'],
       manifest: {
         id: '/',
-        name: 'Nodo Local — Ayuda Terremoto Colombia',
-        short_name: 'Nodo Local',
+        name: 'Réplica — Nodo Local',
+        short_name: 'Réplica',
         description:
           'Coordinación de ayuda humanitaria tras el terremoto del 10 de agosto de 2026 en Chocó, Colombia: mapa en vivo, reportes de necesidades y panel de coordinador offline-first.',
         lang: 'es-CO',

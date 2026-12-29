@@ -1,43 +1,142 @@
-# Chequeo de disponibilidad del despliegue (issue #9).
-#
-# No reemplaza a un monitor externo con alertas por SMS — para eso está
-# sistema-ayuda-nacional/docs/monitoreo.md. Esto es el piso gratuito: si el
-# servicio no responde, el workflow falla y GitHub avisa por correo a quien
-# mantiene el repositorio.
 name: Monitoreo de disponibilidad
 
+# Revisión cada 6 horas del Nodo Central. Distingue tres situaciones que
+# antes se mezclaban en un solo "no responde":
+#   - dormido: Render apagó el proceso por inactividad y despertó al consultarlo;
+#   - proceso vivo pero sin base de datos: /vivo responde 200 y /salud no;
+#   - caído: ni /vivo responde tras varios intentos.
+# Si el servicio está dormido, despertar es normal y la revisión termina bien.
 on:
   schedule:
     - cron: '0 */6 * * *'  # cada 6 horas
   workflow_dispatch:
 
-jobs:
-  salud:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Consultar /salud del Nodo Central
-        run: |
-          URL="${API_URL:-https://ayuda-terremoto-nacional.onrender.com}/salud"
-          echo "Consultando $URL"
+permissions: {}
 
-          # El tier gratuito de Render duerme por inactividad: el primer
-          # request despierta el proceso y puede tardar ~50s. Se reintenta
-          # con margen antes de declararlo caído, para no alertar por algo
-          # que es comportamiento normal del plan.
+jobs:
+  disponibilidad:
+    name: Revisar /vivo y /salud
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      API_URL: ${{ vars.API_URL || 'https://ayuda-terremoto-nacional.onrender.com' }}
+    steps:
+      - name: Consultar el Nodo Central
+        run: |
+          set -uo pipefail
+          base="${API_URL%/}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+
+          echo "Revisando disponibilidad de $base"
+
+          # 1. /vivo no toca la base: solo dice si el proceso está arriba.
+          # El tier gratuito de Render duerme por inactividad y el primer
+          # request tarda ~50 s en despertarlo; se da margen y se reintenta.
+          vivo_ok=0
+          estaba_dormido=0
+          vivo_codigo="000"
           for intento in 1 2 3 4 5; do
-            codigo=$(curl -sS -o respuesta.json -w '%{http_code}' --max-time 90 "$URL" || echo "000")
-            echo "intento $intento → HTTP $codigo"
-            if [ "$codigo" = "200" ]; then
-              cat respuesta.json
-              estado=$(python3 -c "import json;print(json.load(open('respuesta.json'))['estado'])")
-              [ "$estado" = "ok" ] && exit 0
-              echo "::error::El servicio responde pero se reporta '$estado'"
-              exit 1
+            inicio=$(date +%s)
+            vivo_codigo=$(curl -sS -o "$tmp/vivo.json" -w '%{http_code}' --max-time 90 \
+              "$base/vivo" 2>"$tmp/curl.err" || true)
+            [ -n "$vivo_codigo" ] || vivo_codigo="000"
+            duracion=$(( $(date +%s) - inicio ))
+            echo "GET /vivo intento $intento -> HTTP $vivo_codigo (${duracion}s)"
+            if [ "$vivo_codigo" = "200" ]; then
+              vivo_ok=1
+              # Un primer intento lento o que necesitó reintento delata que
+              # el proceso estaba dormido y despertó durante la revisión.
+              if [ "$intento" -gt 1 ] || [ "$duracion" -ge 15 ]; then
+                estaba_dormido=1
+              fi
+              break
             fi
-            sleep 30
+            if [ "$intento" -lt 5 ]; then
+              sleep 15
+            fi
           done
 
-          echo "::error::El Nodo Central no respondió 200 en /salud tras 5 intentos"
-          exit 1
-        env:
-          API_URL: ${{ vars.API_URL }}
+          if [ "$vivo_ok" -ne 1 ]; then
+            mensaje="CAÍDO — /vivo no respondió 200 tras 5 intentos (último HTTP $vivo_codigo). Revisa el despliegue en Render."
+            echo "::error::Estado: $mensaje"
+            {
+              echo "## Monitoreo: CAÍDO"
+              echo ""
+              echo "$mensaje"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # 2. /salud consulta la base. 200 con estado y base ok = sano; 503 o
+          # body degradado = proceso vivo sin base.
+          salud_ok=0
+          salud_codigo="000"
+          for intento in 1 2 3; do
+            salud_codigo=$(curl -sS -o "$tmp/salud.json" -w '%{http_code}' --max-time 60 \
+              "$base/salud" 2>"$tmp/curl.err" || true)
+            [ -n "$salud_codigo" ] || salud_codigo="000"
+            echo "GET /salud intento $intento -> HTTP $salud_codigo"
+            if [ "$salud_codigo" = "200" ] && python3 - "$tmp/salud.json" 2>/dev/null <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as archivo:
+              datos = json.load(archivo)
+          ok = datos.get("estado") == "ok" and datos.get("base_de_datos") == "ok"
+          sys.exit(0 if ok else 1)
+          PY
+            then
+              salud_ok=1
+              break
+            fi
+            if [ "$intento" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+
+          detalle=$(python3 - "$tmp/salud.json" 2>/dev/null <<'PY' || true
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as archivo:
+                  datos = json.load(archivo)
+          except Exception:
+              print("cuerpo no JSON")
+          else:
+              inner = datos.get("detail") if isinstance(datos.get("detail"), dict) else datos
+              estado = inner.get("estado", "desconocido")
+              base = inner.get("base_de_datos", "desconocido")
+              print(f"estado={estado}, base_de_datos={base}")
+          PY
+          )
+
+          if [ "$salud_ok" -ne 1 ]; then
+            dormia=""
+            [ "$estaba_dormido" -eq 1 ] && dormia=" (estaba dormido y despertó)"
+            mensaje="PROCESO VIVO PERO SIN BASE DE DATOS$dormia — /vivo respondió 200, pero /salud devolvió HTTP $salud_codigo ($detalle). Revisa DATABASE_URL en Render y el estado de Neon."
+            echo "::error::Estado: $mensaje"
+            {
+              echo "## Monitoreo: PROCESO VIVO PERO SIN BASE DE DATOS"
+              echo ""
+              echo "$mensaje"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$estaba_dormido" -eq 1 ]; then
+            echo "Estado: DORMIDO — el proceso estaba dormido por inactividad, despertó durante la revisión y /salud responde 200 con la base ok."
+            {
+              echo "## Monitoreo: DORMIDO (despertó y está sano)"
+              echo ""
+              echo "/vivo respondió 200 tras despertar y /salud devolvió 200 con la base de datos ok. Despertar es normal en el tier gratuito de Render."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Estado: ACTIVO — /vivo responde 200 y /salud responde 200 con la base de datos ok."
+            {
+              echo "## Monitoreo: activo"
+              echo ""
+              echo "/vivo respondió 200 y /salud devolvió 200 con estado ok y base_de_datos ok."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

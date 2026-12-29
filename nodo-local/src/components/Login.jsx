@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as api from '../api.js'
 import * as db from '../db.js'
+import { esServidorDespertando } from '../errores.js'
 
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/reverse'
 
@@ -99,8 +100,12 @@ export default function Login({ onLogin }) {
       const sesion = { centroId: centro.id, idTerritorio, token, refreshToken }
       await db.guardarSesion(sesion)
       onLogin(sesion)
-    } catch {
-      setError('No se pudo iniciar sesión. Verifica el id de territorio y el secreto, y que haya conexión.')
+    } catch (error) {
+      if (esServidorDespertando(error)) {
+        setError('El servidor está despertando (puede tardar hasta un minuto). Intenta de nuevo en unos segundos.')
+      } else {
+        setError('No se pudo iniciar sesión. Verifica el id de territorio y el secreto, y que haya conexión.')
+      }
     } finally {
       setCargando(false)
     }
