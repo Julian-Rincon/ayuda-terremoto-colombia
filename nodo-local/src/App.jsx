@@ -13,6 +13,8 @@ import Dashboard from './components/Dashboard.jsx'
 import ActualizacionApp from './components/ActualizacionApp.jsx'
 import './App.css'
 
+// Margen para no despertar un instante antes de la hora programada.
+const ESPERA_MINIMA_REINTENTO_MS = 1000
 const INTERVALO_RENOVACION_MS = 30 * 60 * 1000
 
 function resumenAccion(accion) {
@@ -27,6 +29,7 @@ export default function App() {
   const [pendientes, setPendientes] = useState(0)
   const [rechazadas, setRechazadas] = useState([])
   const [proximoIntento, setProximoIntento] = useState(null)
+  const [vuelta, setVuelta] = useState(0)
   const [aviso, setAviso] = useState(null)
   const [vista, setVista] = useState('inicio')
   const enLinea = useOnlineStatus()
@@ -52,6 +55,8 @@ export default function App() {
         )
       } else if (resultado.temporales > 0) {
         setAviso('No se pudo conectar con el servidor. Las acciones guardadas se reintentarán automáticamente.')
+      } else if (resultado.requierenSesion > 0) {
+        setAviso('Hay entregas guardadas que esperan a que el centro que las registró vuelva a iniciar sesión.')
       } else {
         setAviso(null)
       }
@@ -73,6 +78,9 @@ export default function App() {
   useEffect(() => {
     db.obtenerSesion().then(setSesion)
     actualizarPendientes()
+    // Los formularios públicos también encolan: sin esto, su reintento no se
+    // programaba y el reporte se quedaba en el teléfono.
+    return db.suscribirCola(actualizarPendientes)
   }, [actualizarPendientes])
 
   useEffect(() => {
@@ -82,12 +90,13 @@ export default function App() {
   // Reintento automático con la espera creciente que dejó la cola.
   useEffect(() => {
     if (!enLinea || proximoIntento == null) return undefined
-    const espera = Math.min(Math.max(0, proximoIntento - Date.now()), 2 ** 31 - 1)
+    const espera = Math.min(Math.max(0, proximoIntento - Date.now()) + ESPERA_MINIMA_REINTENTO_MS, 2 ** 31 - 1)
     const temporizador = setTimeout(() => {
-      sincronizar()
+      // Aunque la próxima hora no cambie, se vuelve a programar.
+      sincronizar().finally(() => setVuelta((n) => n + 1))
     }, espera)
     return () => clearTimeout(temporizador)
-  }, [enLinea, proximoIntento, sincronizar])
+  }, [enLinea, proximoIntento, vuelta, sincronizar])
 
   // Renovación automática del JWT: al recuperar conexión y cada 30 minutos
   // mientras la pestaña siga abierta. Un turno de coordinación dura más que el
@@ -124,6 +133,7 @@ export default function App() {
   function handleLogin(nuevaSesion) {
     setSesion(nuevaSesion)
     setVista('coordinador')
+    sincronizar({ forzar: true })
   }
 
   if (sesion === undefined) {

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
 
 function mensajeDeResultado(resultado) {
   if ((resultado.rechazados || 0) > 0) {
@@ -11,9 +11,6 @@ function mensajeDeResultado(resultado) {
   }
   if (resultado.esperandoServidor) {
     return 'El servidor está despertando (puede tardar hasta un minuto). Tu reporte quedó guardado y se enviará automáticamente.'
-  }
-  if ((resultado.sincronizados || 0) > 0) {
-    return 'Reporte enviado. Otras acciones pendientes se reintentarán automáticamente.'
   }
   return 'Reporte guardado localmente — se reintentará.'
 }
@@ -29,13 +26,13 @@ export default function NuevaSolicitudForm({ onEncolada }) {
     setEnviando(true)
     setMensaje(null)
     try {
-      await db.encolarAccion('reporte', { contenido, zona: zona || null, canal: 'manual' })
+      const id = await db.encolarAccion('reporte', { contenido, zona: zona || null, canal: 'manual' })
       setContenido('')
       setZona('')
       onEncolada()
 
       if (navigator.onLine) {
-        const resultado = await sincronizarPendientes()
+        const resultado = await enviarAccion(id)
         onEncolada()
         setMensaje(mensajeDeResultado(resultado))
       } else {

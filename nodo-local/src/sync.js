@@ -25,6 +25,7 @@ function resultadoBase(proximoIntentoEn = null) {
     rechazados: 0,
     temporales: 0,
     omitidos: 0,
+    requierenSesion: 0,
     esperandoServidor: false,
     proximoIntentoEn,
     ultimoErrorRechazo: null,
@@ -38,17 +39,18 @@ async function ejecutarAccion(accion, sesion) {
   } else if (accion.tipo === 'colectivo') {
     await api.crearColectivo(accion.payload, clave)
   } else if (accion.tipo === 'entrega') {
-    if (!sesion) {
-      const error = new Error('No hay sesión activa para sincronizar esta entrega. Vuelve a iniciar sesión.')
-      error.definitivo = true
-      throw error
-    }
     await api.registrarEntrega(accion.payload.centroId, accion.payload.categoria, sesion.token, clave)
   } else {
     const error = new Error(`Tipo de acción desconocido: ${accion.tipo}`)
     error.definitivo = true
     throw error
   }
+}
+
+const MENSAJE_REQUIERE_SESION = 'Inicia sesión con el centro que registró esta entrega para enviarla.'
+
+function esperaSesion(accion, sesion) {
+  return accion.tipo === 'entrega' && sesion?.centroId !== accion.payload.centroId
 }
 
 async function sincronizarAhora({ forzar = false } = {}) {
@@ -91,6 +93,18 @@ async function sincronizarAhora({ forzar = false } = {}) {
       continue
     }
 
+    if (esperaSesion(accion, sesion)) {
+      // No es un rechazo: la entrega es válida y sale al volver a entrar.
+      resultado.requierenSesion += 1
+      if (!accion.requiereSesion) {
+        await db.marcarError(accion.id, MENSAJE_REQUIERE_SESION, {
+          intentos: accion.intentos || 0,
+          requiereSesion: true,
+        })
+      }
+      continue
+    }
+
     try {
       await ejecutarAccion(accion, sesion)
       await db.marcarSincronizado(accion.id)
@@ -99,7 +113,10 @@ async function sincronizarAhora({ forzar = false } = {}) {
       resultado.fallidos += 1
       const mensaje = mensajeDeError(error)
 
-      if (esErrorDefinitivo(error)) {
+      // Un 401 en una entrega es una sesión vencida que no se pudo renovar
+      // (servidor despertando, por ejemplo), no un dato malo: se reintenta.
+      const sesionVencida = accion.tipo === 'entrega' && error?.status === 401
+      if (esErrorDefinitivo(error) && !sesionVencida) {
         // 4xx definitivo: no se reintenta sin fin ni bloquea al resto. Queda
         // visible en `listarRechazados` para que la persona lo corrija.
         await db.marcarRechazado(accion.id, mensaje)
@@ -126,14 +143,57 @@ async function sincronizarAhora({ forzar = false } = {}) {
   return resultado
 }
 
-// Evita que dos disparadores (evento online, envío del formulario, temporizador)
-// manden la misma acción a la vez y creen duplicados en el servidor.
-let sincronizacionEnCurso = null
+// Con la PWA instalada y una pestaña abierta hay dos procesos sobre la misma
+// cola: el candado del navegador evita que ambos la envíen a la vez.
+function conCandado(tarea) {
+  return navigator.locks ? navigator.locks.request('nodo-local-outbox', tarea) : tarea()
+}
 
-export function sincronizarPendientes(opciones = {}) {
-  if (sincronizacionEnCurso) return sincronizacionEnCurso
-  sincronizacionEnCurso = sincronizarAhora(opciones).finally(() => {
-    sincronizacionEnCurso = null
-  })
-  return sincronizacionEnCurso
+let pasadaEnCurso = null
+let pasadaSiguiente = null
+
+// Una sola pasada a la vez. Quien llega durante una recibe el resultado de la
+// siguiente, porque la que está en curso ya leyó la cola y no ve lo nuevo.
+export function sincronizarPendientes({ forzar = false } = {}) {
+  if (!pasadaEnCurso) {
+    pasadaEnCurso = Promise.resolve(conCandado(() => sincronizarAhora({ forzar }))).finally(() => {
+      pasadaEnCurso = null
+    })
+    return pasadaEnCurso
+  }
+  if (pasadaSiguiente) {
+    pasadaSiguiente.forzar ||= forzar
+  } else {
+    const turno = { forzar }
+    turno.promesa = pasadaEnCurso
+      .catch(() => {})
+      .then(() => {
+        pasadaSiguiente = null
+        return sincronizarPendientes({ forzar: turno.forzar })
+      })
+    pasadaSiguiente = turno
+  }
+  return pasadaSiguiente.promesa
+}
+
+// Sincroniza y cuenta solo qué pasó con esta acción: el resultado global puede
+// decir "enviado" por otra que estaba en la cola.
+export async function enviarAccion(id) {
+  const global = await sincronizarPendientes()
+  const accion = await db.obtenerAccion(id)
+  const resultado = resultadoBase(global.proximoIntentoEn)
+  if (accion?.estado === 'sincronizado') {
+    resultado.sincronizados = 1
+  } else if (accion?.estado === 'rechazado') {
+    resultado.fallidos = 1
+    resultado.rechazados = 1
+    resultado.ultimoErrorRechazo = accion.error
+  } else if (accion?.requiereSesion) {
+    resultado.requierenSesion = 1
+  } else {
+    resultado.fallidos = 1
+    resultado.temporales = 1
+    resultado.esperandoServidor = global.esperandoServidor
+  }
+  return resultado
 }

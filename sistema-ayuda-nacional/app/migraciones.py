@@ -39,9 +39,21 @@ def bloquear_migraciones(connection) -> None:
         )
 
 
+def limitar_esperas(connection) -> None:
+    """
+    Un bloqueo ajeno o una sentencia colgada debe terminar en error (que se
+    registra y se reintenta), no en un arranque detenido sin explicación.
+    SET LOCAL dura solo esta transacción, así que es seguro con PgBouncer.
+    """
+    if connection.dialect.name == "postgresql":
+        connection.execute(text("SET LOCAL lock_timeout = '20s'"))
+        connection.execute(text("SET LOCAL statement_timeout = '120s'"))
+
+
 def aplicar_migraciones(engine) -> None:
     config = _configuracion()
     with engine.begin() as connection:
+        limitar_esperas(connection)
         bloquear_migraciones(connection)
         inspector = inspect(connection)
         hay_alembic_version = inspector.has_table("alembic_version")

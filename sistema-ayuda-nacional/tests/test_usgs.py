@@ -37,6 +37,11 @@ FEATURE_COLOMBIA_LEVE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _base_lista(monkeypatch):
+    monkeypatch.setattr(usgs, "esta_base_lista", lambda: True)
+
+
 @pytest.mark.asyncio
 async def test_escuchar_usgs_activa_modo_emergencia_para_sismo_colombiano_fuerte(db_session, monkeypatch):
     async def _mock_get(self, url, **kwargs):
@@ -419,3 +424,16 @@ async def test_feed_usgs_usa_timeout_explicito(monkeypatch):
     assert capturado["timeout"] is not None
     assert capturado["timeout"].connect == 5.0
     assert capturado["timeout"].read == 10.0
+
+
+@pytest.mark.asyncio
+async def test_ciclo_espera_a_que_la_base_este_sembrada(monkeypatch):
+    async def _descargar():
+        return [{}]
+
+    monkeypatch.setattr(usgs, "_descargar_features", _descargar)
+    monkeypatch.setattr(usgs, "_extraer_datos", lambda _f: {"id_externo": "us-nuevo"})
+    monkeypatch.setattr(usgs, "esta_base_lista", lambda: False)
+    monkeypatch.setattr(usgs, "SessionLocal", lambda: pytest.fail("no debe abrir sesión"))
+    assert await usgs._ciclo_usgs() == []
+    assert not usgs._ya_procesado("us-nuevo")

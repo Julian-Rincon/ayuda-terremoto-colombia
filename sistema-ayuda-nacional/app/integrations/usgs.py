@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import auth, models
-from ..database import SessionLocal
+from ..database import SessionLocal, esta_base_lista
 from ..websocket_manager import manager
 from . import geocoding
 
@@ -279,6 +279,10 @@ async def _ciclo_usgs() -> list["models.EventoSismico"]:
         if datos is not None and not _ya_procesado(datos["id_externo"]):
             pendientes.append(feature)
     if not pendientes:
+        return []
+    if not esta_base_lista():
+        # Antes de la semilla, un sismo crearía un centro con las coordenadas
+        # del epicentro. No se recuerda: el próximo ciclo lo procesa.
         return []
 
     db = None

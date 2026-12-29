@@ -4,7 +4,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import NuevaSolicitudForm from './NuevaSolicitudForm.jsx'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
 
 // Nunca red real ni IndexedDB real en estos tests: se mockean db.js y sync.js
 // (que es quien internamente llamaría a api.js para sincronizar).
@@ -75,7 +75,7 @@ describe('NuevaSolicitudForm', () => {
         canal: 'manual',
       })
     })
-    expect(sincronizarPendientes).not.toHaveBeenCalled()
+    expect(enviarAccion).not.toHaveBeenCalled()
     expect(onEncolada).toHaveBeenCalled()
     expect(
       await screen.findByText(/guardado localmente.*se enviará cuando vuelva la conexión/i),
@@ -86,7 +86,7 @@ describe('NuevaSolicitudForm', () => {
 
   it('en línea: sincroniza de inmediato y muestra "Reporte enviado." si la sincronización tuvo éxito', async () => {
     enLinea(true)
-    sincronizarPendientes.mockResolvedValue({ sincronizados: 1, fallidos: 0 })
+    enviarAccion.mockResolvedValue({ sincronizados: 1, fallidos: 0 })
     const user = userEvent.setup()
     const onEncolada = vi.fn()
     render(<NuevaSolicitudForm onEncolada={onEncolada} />)
@@ -95,7 +95,7 @@ describe('NuevaSolicitudForm', () => {
     await user.click(screen.getByRole('button', { name: /registrar/i }))
 
     await waitFor(() => {
-      expect(sincronizarPendientes).toHaveBeenCalled()
+      expect(enviarAccion).toHaveBeenCalled()
     })
     expect(db.encolarAccion).toHaveBeenCalledWith('reporte', {
       contenido: 'Sin agua potable',
@@ -108,7 +108,7 @@ describe('NuevaSolicitudForm', () => {
 
   it('en línea pero la sincronización no logra enviar nada: avisa que se reintentará', async () => {
     enLinea(true)
-    sincronizarPendientes.mockResolvedValue({ sincronizados: 0, fallidos: 1 })
+    enviarAccion.mockResolvedValue({ sincronizados: 0, fallidos: 1 })
     const user = userEvent.setup()
     render(<NuevaSolicitudForm onEncolada={vi.fn()} />)
 
@@ -120,7 +120,7 @@ describe('NuevaSolicitudForm', () => {
 
   it('si el servidor está despertando, lo dice claro y conserva el reporte', async () => {
     enLinea(true)
-    sincronizarPendientes.mockResolvedValue({
+    enviarAccion.mockResolvedValue({
       sincronizados: 0,
       fallidos: 1,
       temporales: 1,
@@ -140,7 +140,7 @@ describe('NuevaSolicitudForm', () => {
 
   it('si el servidor rechaza el reporte (4xx), muestra el motivo para que la persona lo corrija', async () => {
     enLinea(true)
-    sincronizarPendientes.mockResolvedValue({
+    enviarAccion.mockResolvedValue({
       sincronizados: 0,
       fallidos: 1,
       temporales: 0,

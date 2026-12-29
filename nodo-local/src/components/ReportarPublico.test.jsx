@@ -4,7 +4,7 @@ import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ReportarPublico from './ReportarPublico.jsx'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
 
 vi.mock('../db.js')
 vi.mock('../sync.js')
@@ -33,13 +33,13 @@ describe('ReportarPublico', () => {
       zona: null,
       canal: 'manual',
     })
-    expect(sincronizarPendientes).not.toHaveBeenCalled()
+    expect(enviarAccion).not.toHaveBeenCalled()
     expect(await screen.findByText(/guardado localmente/i)).toBeInTheDocument()
   })
 
   it('en línea, si el servidor está despertando, avisa y conserva el reporte', async () => {
     vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true)
-    sincronizarPendientes.mockResolvedValue({
+    enviarAccion.mockResolvedValue({
       sincronizados: 0,
       fallidos: 1,
       temporales: 1,

@@ -66,6 +66,26 @@ export async function obtenerEnviosCache(centroId) {
 
 // ---------- Cola de salida (outbox) — acciones pendientes de sincronizar ----------
 
+// La cola cambia desde varios formularios; quien muestre su estado o programe
+// reintentos se suscribe aquí en vez de depender de que cada uno avise.
+const oyentesCola = new Set()
+
+export function suscribirCola(oyente) {
+  oyentesCola.add(oyente)
+  return () => oyentesCola.delete(oyente)
+}
+
+async function guardarEnCola(db, accion) {
+  const id = await db.put('outbox', accion)
+  oyentesCola.forEach((oyente) => oyente())
+  return id
+}
+
+export async function obtenerAccion(id) {
+  const db = await getDb()
+  return (await db.get('outbox', id)) ?? null
+}
+
 // randomUUID solo existe en contextos seguros; un nodo servido por http en una
 // red local usa el camino alterno.
 export function nuevaClave() {
@@ -88,7 +108,7 @@ export async function asegurarClave(id) {
 
 export async function encolarAccion(tipo, payload) {
   const db = await getDb()
-  const id = await db.add('outbox', {
+  const id = await guardarEnCola(db, {
     tipo,
     payload,
     clave: nuevaClave(),
@@ -116,7 +136,7 @@ export async function marcarSincronizado(id) {
   accion.error = null
   accion.siguienteIntentoEn = null
   accion.actualizadoEn = new Date().toISOString()
-  await db.put('outbox', accion)
+  await guardarEnCola(db, accion)
 }
 
 // Error temporal: se conserva en la cola y se reintenta cuando venza
@@ -129,8 +149,10 @@ export async function marcarError(id, mensaje, detalles = {}) {
   accion.error = mensaje
   accion.intentos = detalles.intentos ?? (accion.intentos || 0) + 1
   accion.siguienteIntentoEn = detalles.siguienteIntentoEn ?? null
+  // Solo se puede enviar cuando entre el centro dueño de la entrega.
+  accion.requiereSesion = detalles.requiereSesion ?? false
   accion.actualizadoEn = new Date().toISOString()
-  await db.put('outbox', accion)
+  await guardarEnCola(db, accion)
 }
 
 // Un 4xx definitivo no se reintenta solo: queda visible para que la persona
@@ -143,7 +165,7 @@ export async function marcarRechazado(id, mensaje) {
   accion.error = mensaje
   accion.siguienteIntentoEn = null
   accion.actualizadoEn = new Date().toISOString()
-  await db.put('outbox', accion)
+  await guardarEnCola(db, accion)
 }
 
 export async function listarRechazados() {
@@ -155,10 +177,12 @@ export async function listarRechazados() {
 export async function descartarAccion(id) {
   const db = await getDb()
   await db.delete('outbox', id)
+  oyentesCola.forEach((oyente) => oyente())
 }
 
 export async function obtenerProximoIntento(ahora = Date.now()) {
-  const pendientes = await listarPendientes()
+  // Lo que espera un inicio de sesión no se arregla con el reloj.
+  const pendientes = (await listarPendientes()).filter((accion) => !accion.requiereSesion)
   if (pendientes.length === 0) return null
   return Math.min(
     ...pendientes.map((accion) =>

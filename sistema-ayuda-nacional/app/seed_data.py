@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from . import auth
 from .colombia import DEPARTAMENTOS_COLOMBIA
 from .models import CentroLocal, Colectivo, NodoCredencial, TipoColectivo
+from .migraciones import limitar_esperas
 
 # Distinta de la clave de migraciones: la semilla también se serializa en
 # Postgres para que dos instancias arrancando a la vez no inserten duplicados.
@@ -112,6 +113,7 @@ def sembrar_datos_iniciales(db: Session) -> None:
     try:
         # El lock se toma antes de leer: si otro proceso está sembrando, este
         # espera a que confirme y luego ve los registros ya insertados.
+        limitar_esperas(db.connection())
         bloquear_semilla(db)
 
         existentes = {

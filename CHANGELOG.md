@@ -1,7 +1,7 @@
 # Registro de cambios
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
-El proyecto no publica versiones etiquetadas: lo que se mantiene es `main`.
+`main` es lo que está desplegado; las versiones se etiquetan desde la 1.0.0.
 
 ## [1.0.0] - 2026-12-29
 
@@ -21,6 +21,18 @@ El proyecto no publica versiones etiquetadas: lo que se mantiene es `main`.
 - **Escucha de USGS sin consultar la base en cada ciclo**: recuerda en memoria
   los ids ya procesados (con tope), tolera fallos de sesión/red y hace rollback
   ante errores.
+- **Reintentar ya no duplica.** La PWA manda una `Idempotency-Key` por acción y
+  el servidor devuelve lo ya guardado. Antes, si se perdía la respuesta, un
+  reintento creaba otro reporte o cerraba la solicitud de otra persona. La
+  cabecera es opcional para los demás clientes.
+- **Cola offline más segura:** espera creciente con `Retry-After`, tiempo límite
+  de 75 s para el servidor dormido, reintento automático también en los
+  formularios públicos y un solo envío a la vez entre pestañas. Las entregas sin
+  sesión esperan a que vuelva a entrar su centro en lugar de descartarse.
+- **Respaldo diario cifrado** (`respaldo.yml`): `pg_dump` cifrado con age,
+  guardado 30 días, y `scripts/restaurar.sh` para recuperarlo.
+- **Monitoreo cada 6 horas** que distingue dormido, vivo sin base y caído.
+- **Guía de migración a Neon** (la base gratis de Render vence y se borra).
 - Pool de Postgres con `pool_pre_ping`, `pool_recycle` de 280 s, pool pequeño,
   timeouts cortos y keepalives TCP, compatible con el endpoint `-pooler` de
   Neon. Apagado ordenado: cancela y espera tareas, y cierra el pool.

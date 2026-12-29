@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import * as db from './db.js'
 import * as api from './api.js'
-import { sincronizarPendientes, calcularEsperaMs, ESPERA_BASE_MS, ESPERA_MAXIMA_MS } from './sync.js'
+import { sincronizarPendientes, enviarAccion, calcularEsperaMs, ESPERA_BASE_MS, ESPERA_MAXIMA_MS } from './sync.js'
 
 vi.mock('./api.js')
 
@@ -188,9 +188,10 @@ describe('sincronizarPendientes', () => {
 
     const resultado = await sincronizarPendientes()
 
-    expect(resultado).toMatchObject({ sincronizados: 0, fallidos: 1, rechazados: 1 })
+    expect(resultado).toMatchObject({ sincronizados: 0, rechazados: 0, requierenSesion: 1 })
     expect(api.registrarEntrega).not.toHaveBeenCalled()
-    expect(await db.listarRechazados()).toHaveLength(1)
+    expect(await db.listarRechazados()).toHaveLength(0)
+    expect(await db.contarPendientes()).toBe(1)
   })
 
   it('reintenta acciones que quedaron en error solo cuando vence la espera', async () => {
@@ -235,8 +236,8 @@ describe('sincronizarPendientes', () => {
     const segunda = sincronizarPendientes()
     resolver({ id: 1 })
 
-    const [r1, r2] = await Promise.all([primera, segunda])
-    expect(r1).toBe(r2)
+    const [r1] = await Promise.all([primera, segunda])
+    expect(r1.sincronizados).toBe(1)
     expect(api.crearReporte).toHaveBeenCalledTimes(1)
   })
 
@@ -253,5 +254,42 @@ describe('sincronizarPendientes', () => {
     expect(claves[0]).toBeTruthy()
     expect(claves[1]).toBe(claves[0])
     expect(claves[2]).not.toBe(claves[0])
+  })
+
+  it('una acción encolada durante una pasada sale en la siguiente y se informa por separado', async () => {
+    let soltar
+    api.crearReporte.mockReturnValueOnce(new Promise((resolve) => (soltar = resolve)))
+    await db.encolarAccion('reporte', { contenido: 'uno' })
+    const primera = sincronizarPendientes()
+    await vi.waitFor(() => expect(api.crearReporte).toHaveBeenCalledTimes(1))
+
+    const id = await db.encolarAccion('reporte', { contenido: 'dos' })
+    api.crearReporte.mockRejectedValueOnce(errorHttp(503, 'despertando', { servidorDespertando: true }))
+    const segunda = enviarAccion(id)
+    soltar({ id: 1 })
+
+    expect((await primera).sincronizados).toBe(1)
+    expect(await segunda).toMatchObject({ sincronizados: 0, fallidos: 1, esperandoServidor: true })
+  })
+
+  it('una entrega con la sesión vencida se reintenta en vez de rechazarse', async () => {
+    await db.guardarSesion({ centroId: 1, idTerritorio: 'x', token: 'jwt-viejo' })
+    api.registrarEntrega.mockRejectedValueOnce(errorHttp(401, 'Token expirado'))
+    await db.encolarAccion('entrega', { centroId: 1, categoria: 'agua' })
+    expect(await sincronizarPendientes()).toMatchObject({ rechazados: 0, temporales: 1 })
+    api.registrarEntrega.mockResolvedValueOnce({ id: 5 })
+    expect(await sincronizarPendientes({ forzar: true })).toMatchObject({ sincronizados: 1 })
+  })
+
+  it('una entrega espera al centro que la registró y no se manda con otra sesión', async () => {
+    await db.encolarAccion('entrega', { centroId: 1, categoria: 'agua' })
+    await db.guardarSesion({ centroId: 2, idTerritorio: 'y', token: 'jwt-2' })
+    expect(await sincronizarPendientes()).toMatchObject({ requierenSesion: 1, rechazados: 0 })
+    expect(await db.obtenerProximoIntento()).toBeNull()
+
+    await db.guardarSesion({ centroId: 1, idTerritorio: 'x', token: 'jwt-1' })
+    api.registrarEntrega.mockResolvedValueOnce({ id: 5 })
+    expect(await sincronizarPendientes()).toMatchObject({ sincronizados: 1 })
+    expect(api.registrarEntrega).toHaveBeenCalledWith(1, 'agua', 'jwt-1', expect.any(String))
   })
 })

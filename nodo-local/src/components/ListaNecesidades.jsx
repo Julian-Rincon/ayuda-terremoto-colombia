@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import * as api from '../api.js'
 import * as db from '../db.js'
-import { sincronizarPendientes } from '../sync.js'
+import { enviarAccion } from '../sync.js'
 
 export default function ListaNecesidades({ sesion, enLinea, onAccionEncolada }) {
   const [necesidades, setNecesidades] = useState(null)
@@ -42,16 +42,20 @@ export default function ListaNecesidades({ sesion, enLinea, onAccionEncolada }) 
 
   async function marcarEntrega(categoria) {
     setMensaje(null)
-    await db.encolarAccion('entrega', { centroId: sesion.centroId, categoria })
+    const id = await db.encolarAccion('entrega', { centroId: sesion.centroId, categoria })
     onAccionEncolada()
     const base = `Entrega de "${categoria}" registrada.`
     if (navigator.onLine) {
-      const resultado = await sincronizarPendientes()
+      const resultado = await enviarAccion(id)
       onAccionEncolada()
       if ((resultado.rechazados || 0) > 0) {
         setMensaje(
           `No se pudo registrar la entrega: ${resultado.ultimoErrorRechazo || 'el servidor la rechazó'}.`,
         )
+        return
+      }
+      if (resultado.requierenSesion) {
+        setMensaje('La entrega quedó guardada. Vuelve a iniciar sesión para enviarla.')
         return
       }
       if (resultado.esperandoServidor) {
