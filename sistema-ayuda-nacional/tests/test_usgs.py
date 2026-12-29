@@ -1,5 +1,9 @@
+import asyncio
+from datetime import datetime, timezone
+
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from app import models
 from app.integrations import geocoding, usgs
@@ -201,3 +205,217 @@ async def test_sismo_fuerte_si_falla_geocodificacion_no_crea_centro_ni_lanza(db_
 
     assert len(eventos) == 1  # el evento sí se guarda, solo no se abre centro
     assert db_session.query(models.CentroLocal).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_ciclo_no_abre_sesion_si_no_hay_eventos_de_colombia_nuevos(monkeypatch):
+    async def _mock_get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"features": [FEATURE_FUERA_DE_COLOMBIA]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _mock_get)
+
+    def _no_debe_abrir_sesion():
+        raise AssertionError("no debía abrir sesión de base sin eventos nuevos")
+
+    monkeypatch.setattr(usgs, "SessionLocal", _no_debe_abrir_sesion)
+
+    assert await usgs._ciclo_usgs() == []
+
+
+@pytest.mark.asyncio
+async def test_ciclo_recuerda_en_memoria_ids_ya_procesados(monkeypatch, db_session):
+    async def _mock_get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"features": [FEATURE_COLOMBIA_LEVE]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _mock_get)
+
+    eventos = await usgs.escuchar_usgs_una_vez(db_session)
+    assert len(eventos) == 1
+    assert usgs._ya_procesado("us_test_leve")
+
+    def _no_debe_abrir_sesion():
+        raise AssertionError("el id ya procesado no debe volver a abrir la base")
+
+    monkeypatch.setattr(usgs, "SessionLocal", _no_debe_abrir_sesion)
+    assert await usgs._ciclo_usgs() == []
+
+
+@pytest.mark.asyncio
+async def test_id_solo_se_recuerda_despues_de_guardar_bien(monkeypatch, db_session):
+    async def _mock_get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"features": [FEATURE_COLOMBIA_LEVE]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _mock_get)
+
+    commit_original = db_session.commit
+    fallo = {"primera": True}
+
+    def _commit_que_falla():
+        if fallo["primera"]:
+            fallo["primera"] = False
+            raise OperationalError("INSERT", {}, Exception("base caída"))
+        return commit_original()
+
+    monkeypatch.setattr(db_session, "commit", _commit_que_falla)
+
+    assert await usgs.escuchar_usgs_una_vez(db_session) == []
+    assert not usgs._ya_procesado("us_test_leve")
+    assert db_session.query(models.EventoSismico).count() == 0
+
+    eventos = await usgs.escuchar_usgs_una_vez(db_session)
+    assert len(eventos) == 1
+    assert usgs._ya_procesado("us_test_leve")
+
+
+@pytest.mark.asyncio
+async def test_ciclo_no_muere_si_falla_crear_la_sesion(monkeypatch):
+    async def _mock_get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"features": [FEATURE_COLOMBIA_LEVE]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _mock_get)
+
+    def _sesion_rota():
+        raise RuntimeError("pool agotado")
+
+    monkeypatch.setattr(usgs, "SessionLocal", _sesion_rota)
+
+    assert await usgs._ciclo_usgs() == []
+
+
+@pytest.mark.asyncio
+async def test_ciclo_hace_rollback_si_falla_procesar(monkeypatch):
+    async def _mock_get(self, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"features": [FEATURE_COLOMBIA_LEVE]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _mock_get)
+
+    class _SesionFalsa:
+        def __init__(self):
+            self.rollback_llamado = False
+            self.cerrada = False
+
+        def rollback(self):
+            self.rollback_llamado = True
+
+        def close(self):
+            self.cerrada = True
+
+    sesion = _SesionFalsa()
+    monkeypatch.setattr(usgs, "SessionLocal", lambda: sesion)
+
+    async def _procesar_rompe(_db, _features):
+        raise RuntimeError("fallo de base")
+
+    monkeypatch.setattr(usgs, "_procesar_eventos", _procesar_rompe)
+
+    assert await usgs._ciclo_usgs() == []
+    assert sesion.rollback_llamado is True
+    assert sesion.cerrada is True
+
+
+@pytest.mark.asyncio
+async def test_loop_no_muere_por_excepciones_repetidas(monkeypatch):
+    intentos = {"n": 0}
+
+    async def _ciclo_que_falla():
+        intentos["n"] += 1
+        if intentos["n"] >= 3:
+            raise asyncio.CancelledError()
+        raise RuntimeError("fallo inesperado")
+
+    async def _sleep_noop(_segundos):
+        return
+
+    monkeypatch.setattr(usgs, "_ciclo_usgs", _ciclo_que_falla)
+    monkeypatch.setattr(usgs.asyncio, "sleep", _sleep_noop)
+
+    with pytest.raises(asyncio.CancelledError):
+        await usgs.escuchar_usgs_loop()
+
+    assert intentos["n"] == 3
+
+
+def test_insercion_simultanea_del_mismo_id_externo_no_rompe(db_session):
+    momento = datetime.now(timezone.utc)
+    base = dict(
+        id_externo="us_duplicado",
+        magnitud=4.0,
+        profundidad=10.0,
+        lat=4.0,
+        lon=-74.0,
+        lugar="Bogotá",
+        fuente="usgs",
+        timestamp=momento,
+    )
+    primero = models.EventoSismico(**base)
+    db_session.add(primero)
+    db_session.commit()
+
+    duplicado = models.EventoSismico(**base)
+    resultado = usgs._guardar_evento(db_session, duplicado)
+
+    assert resultado is None
+    assert db_session.query(models.EventoSismico).filter_by(id_externo="us_duplicado").count() == 1
+    # La sesión quedó utilizable después del rollback del IntegrityError.
+    assert db_session.query(models.EventoSismico).count() == 1
+
+
+def test_memoria_de_ids_procesados_tiene_tope():
+    for i in range(usgs.MAX_PROCESADOS + 5):
+        usgs._recordar_procesado(f"id-{i}")
+
+    assert len(usgs._procesados) == usgs.MAX_PROCESADOS
+    assert not usgs._ya_procesado("id-0")
+    assert usgs._ya_procesado(f"id-{usgs.MAX_PROCESADOS + 4}")
+
+
+@pytest.mark.asyncio
+async def test_feed_usgs_usa_timeout_explicito(monkeypatch):
+    capturado = {}
+
+    class _Respuesta:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"features": []}
+
+    class _Cliente:
+        def __init__(self, timeout=None):
+            capturado["timeout"] = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def get(self, _url):
+            return _Respuesta()
+
+    monkeypatch.setattr(usgs.httpx, "AsyncClient", _Cliente)
+
+    assert await usgs._descargar_features() == []
+    assert capturado["timeout"] is not None
+    assert capturado["timeout"].connect == 5.0
+    assert capturado["timeout"].read == 10.0
