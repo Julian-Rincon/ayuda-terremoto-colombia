@@ -6,14 +6,14 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import List, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import text
-from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as PoolTimeoutError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from . import auth, dedup, models, pipeline, schemas
@@ -294,31 +294,71 @@ def resumen_necesidades_ia(centro_id: int, db: Session = Depends(get_db)):
     )
 
 
+# Cabecera opcional: los clientes viejos o externos siguen funcionando sin ella.
+ClaveIdempotencia = Header(default=None, alias="Idempotency-Key", min_length=8, max_length=64)
+
+
+def _ya_registrado(db: Session, columna, clave: Optional[str]):
+    """Devuelve lo que ya creó esta misma clave, o None si es una acción nueva."""
+    if clave is None:
+        return None
+    return db.query(columna.class_).filter(columna == clave).first()
+
+
+def _guardar_una_vez(db: Session, objeto, columna, clave: Optional[str]):
+    """
+    Confirma los cambios. Si otra petición con la misma clave ganó la carrera,
+    devuelve su registro. El segundo valor indica si se guardó algo nuevo.
+    """
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        previo = _ya_registrado(db, columna, clave)
+        if previo is None:
+            raise
+        return previo, False
+    db.refresh(objeto)
+    return objeto, True
+
+
 @app.post("/api/v1/centros/{centro_id}/entregas", response_model=schemas.SolicitudOut)
 def registrar_entrega(
     centro_id: int,
-    payload: dict,
+    payload: schemas.EntregaCreate,
     db: Session = Depends(get_db),
     identidad: dict = Depends(auth.requerir_centro_autenticado),
+    clave: Optional[str] = ClaveIdempotencia,
 ):
     if identidad["centro_id"] != centro_id:
         raise HTTPException(403, "El token no corresponde a este centro")
+
+    previa = _ya_registrado(db, models.Solicitud.clave_entrega, clave)
+    if previa:
+        if previa.centro_id != centro_id:
+            raise HTTPException(409, "Esa clave ya se usó en otro centro")
+        return previa
 
     solicitud = (
         db.query(models.Solicitud)
         .filter(
             models.Solicitud.centro_id == centro_id,
-            models.Solicitud.categoria == payload["categoria"],
+            models.Solicitud.categoria == payload.categoria,
             models.Solicitud.estado == models.EstadoSolicitud.pendiente,
         )
+        .order_by(models.Solicitud.creado_en, models.Solicitud.id)
+        # Dos entregas a la vez no deben cerrar la misma solicitud.
+        .with_for_update(skip_locked=True)
         .first()
     )
     if not solicitud:
         raise HTTPException(404, "No hay una solicitud pendiente de esa categoría para este centro")
 
     solicitud.estado = models.EstadoSolicitud.completada
-    db.commit()
-    db.refresh(solicitud)
+    solicitud.clave_entrega = clave
+    solicitud, _ = _guardar_una_vez(db, solicitud, models.Solicitud.clave_entrega, clave)
+    if solicitud.centro_id != centro_id:
+        raise HTTPException(409, "Esa clave ya se usó en otro centro")
     return solicitud
 
 
@@ -369,7 +409,11 @@ def _emitir_tokens(centro: models.CentroLocal) -> schemas.TokenOut:
 
 @app.post("/api/v1/reportes", response_model=schemas.ReporteCiudadanoOut)
 @limiter.limit("10/minute")
-async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudadanoCreate, db: Session = Depends(get_db)):
+async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudadanoCreate, db: Session = Depends(get_db), clave: Optional[str] = ClaveIdempotencia):
+    previo = _ya_registrado(db, models.ReporteCiudadano.clave_idempotencia, clave)
+    if previo:
+        return previo
+
     clasificacion = clasificar_reporte(payload.contenido)
     reporte = models.ReporteCiudadano(
         canal=payload.canal,
@@ -381,11 +425,13 @@ async def crear_reporte_manual(request: Request, payload: schemas.ReporteCiudada
         lat=payload.lat,
         lon=payload.lon,
         zona=payload.zona,
+        clave_idempotencia=clave,
     )
     dedup.marcar_posible_duplicado(db, reporte)
     db.add(reporte)
-    db.commit()
-    db.refresh(reporte)
+    reporte, es_nuevo = _guardar_una_vez(db, reporte, models.ReporteCiudadano.clave_idempotencia, clave)
+    if not es_nuevo:
+        return reporte
     await manager.broadcast("nuevo_reporte", schemas.ReporteCiudadanoOut.model_validate(reporte).model_dump())
     return reporte
 
@@ -581,16 +627,21 @@ async def actualizar_estado_envio(envio_id: int, payload: schemas.EnvioEstadoUpd
 
 @app.post("/api/v1/colectivos", response_model=schemas.ColectivoOut)
 @limiter.limit("10/minute")
-async def crear_colectivo(request: Request, payload: schemas.ColectivoCreate, db: Session = Depends(get_db)):
+async def crear_colectivo(request: Request, payload: schemas.ColectivoCreate, db: Session = Depends(get_db), clave: Optional[str] = ClaveIdempotencia):
     """
     Registro público, sin autenticación: cualquier voluntario o colectivo
     puede anotarse. Nace sin verificar — nunca aparece como disponible ni
     se le puede asignar nada hasta que un humano coordinador lo confirme.
     """
-    colectivo = models.Colectivo(**payload.model_dump())
+    previo = _ya_registrado(db, models.Colectivo.clave_idempotencia, clave)
+    if previo:
+        return previo
+
+    colectivo = models.Colectivo(**payload.model_dump(), clave_idempotencia=clave)
     db.add(colectivo)
-    db.commit()
-    db.refresh(colectivo)
+    colectivo, es_nuevo = _guardar_una_vez(db, colectivo, models.Colectivo.clave_idempotencia, clave)
+    if not es_nuevo:
+        return colectivo
     await manager.broadcast("nuevo_colectivo", schemas.ColectivoOut.model_validate(colectivo).model_dump())
     return colectivo
 

@@ -137,17 +137,24 @@ export function obtenerNecesidades(centroId) {
   return solicitar(`/api/v1/centros/${centroId}/necesidades`)
 }
 
-export function crearReporte(payload) {
+// La misma clave en cada reintento permite al servidor reconocer una acción que
+// ya guardó aunque la respuesta se haya perdido.
+function cabeceraClave(clave) {
+  return clave ? { 'Idempotency-Key': clave } : {}
+}
+
+export function crearReporte(payload, clave) {
   return solicitar('/api/v1/reportes', {
     method: 'POST',
+    headers: cabeceraClave(clave),
     body: JSON.stringify(payload),
   })
 }
 
-export function registrarEntrega(centroId, categoria, token) {
+export function registrarEntrega(centroId, categoria, token, clave) {
   return solicitar(`/api/v1/centros/${centroId}/entregas`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, ...cabeceraClave(clave) },
     body: JSON.stringify({ categoria }),
   })
 }
@@ -160,9 +167,10 @@ export function obtenerResumenNacional() {
   return solicitar('/api/v1/resumen')
 }
 
-export function crearColectivo(payload) {
+export function crearColectivo(payload, clave) {
   return solicitar('/api/v1/colectivos', {
     method: 'POST',
+    headers: cabeceraClave(clave),
     body: JSON.stringify(payload),
   })
 }

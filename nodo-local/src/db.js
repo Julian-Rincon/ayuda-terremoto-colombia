@@ -66,11 +66,32 @@ export async function obtenerEnviosCache(centroId) {
 
 // ---------- Cola de salida (outbox) — acciones pendientes de sincronizar ----------
 
+// randomUUID solo existe en contextos seguros; un nodo servido por http en una
+// red local usa el camino alterno.
+export function nuevaClave() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+// Las acciones encoladas por versiones anteriores no traen clave: se les asigna
+// una y se guarda antes del primer envío, para repetirla en los reintentos.
+export async function asegurarClave(id) {
+  const db = await getDb()
+  const accion = await db.get('outbox', id)
+  if (!accion) return null
+  if (!accion.clave) {
+    accion.clave = nuevaClave()
+    await db.put('outbox', accion)
+  }
+  return accion.clave
+}
+
 export async function encolarAccion(tipo, payload) {
   const db = await getDb()
   const id = await db.add('outbox', {
     tipo,
     payload,
+    clave: nuevaClave(),
     estado: 'pendiente',
     error: null,
     intentos: 0,

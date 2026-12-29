@@ -58,7 +58,7 @@ describe('sincronizarPendientes', () => {
     const resultado = await sincronizarPendientes()
 
     expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
-    expect(api.crearReporte).toHaveBeenCalledWith({ contenido: 'Sin agua potable' })
+    expect(api.crearReporte).toHaveBeenCalledWith({ contenido: 'Sin agua potable' }, expect.any(String))
     expect(await db.listarPendientes()).toHaveLength(0)
   })
 
@@ -170,7 +170,7 @@ describe('sincronizarPendientes', () => {
     const resultado = await sincronizarPendientes()
 
     expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
-    expect(api.registrarEntrega).toHaveBeenCalledWith(1, 'agua', 'jwt-123')
+    expect(api.registrarEntrega).toHaveBeenCalledWith(1, 'agua', 'jwt-123', expect.any(String))
   })
 
   it('sincroniza un registro de colectivo pendiente', async () => {
@@ -180,7 +180,7 @@ describe('sincronizarPendientes', () => {
     const resultado = await sincronizarPendientes()
 
     expect(resultado).toMatchObject({ sincronizados: 1, fallidos: 0 })
-    expect(api.crearColectivo).toHaveBeenCalledWith({ nombre: 'Voluntarios Cuba' })
+    expect(api.crearColectivo).toHaveBeenCalledWith({ nombre: 'Voluntarios Cuba' }, expect.any(String))
   })
 
   it('deja visible una entrega si no hay sesión activa', async () => {
@@ -238,5 +238,20 @@ describe('sincronizarPendientes', () => {
     const [r1, r2] = await Promise.all([primera, segunda])
     expect(r1).toBe(r2)
     expect(api.crearReporte).toHaveBeenCalledTimes(1)
+  })
+
+  it('repite la misma clave en los reintentos y usa otra para cada acción', async () => {
+    api.crearReporte.mockRejectedValueOnce(errorHttp(500, 'respuesta perdida'))
+    await db.encolarAccion('reporte', { contenido: 'uno' })
+    await sincronizarPendientes()
+    api.crearReporte.mockResolvedValue({ id: 1 })
+    await sincronizarPendientes({ forzar: true })
+    await db.encolarAccion('reporte', { contenido: 'dos' })
+    await sincronizarPendientes()
+
+    const claves = api.crearReporte.mock.calls.map((llamada) => llamada[1])
+    expect(claves[0]).toBeTruthy()
+    expect(claves[1]).toBe(claves[0])
+    expect(claves[2]).not.toBe(claves[0])
   })
 })

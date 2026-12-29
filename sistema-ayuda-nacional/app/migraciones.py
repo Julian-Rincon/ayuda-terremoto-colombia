@@ -20,6 +20,9 @@ RUTA_MIGRACIONES = RAIZ_BACKEND / "migrations"
 # migraciones. Distinta de la que usa la semilla.
 CLAVE_BLOQUEO_MIGRACIONES = 744126001
 
+# Esquema que dejaba `create_all` antes de adoptar Alembic (versión 0.1.0).
+REVISION_PREVIA_A_ALEMBIC = "0001_inicial"
+
 
 def _configuracion() -> Config:
     config = Config(str(RUTA_ALEMBIC_INI))
@@ -47,11 +50,10 @@ def aplicar_migraciones(engine) -> None:
         config.attributes["connection"] = connection
         try:
             if hay_tablas_de_la_app and not hay_alembic_version:
-                # Una base creada antes de Alembic (create_all) ya tiene el
-                # esquema: se marca como la revisión inicial en vez de intentar
-                # crear tablas que ya existen.
-                command.stamp(config, "head")
-            else:
-                command.upgrade(config, "head")
+                # Una base creada antes de Alembic (create_all) ya tiene las
+                # tablas de la revisión inicial: se marca en esa revisión (no
+                # en "head") y luego se aplican las posteriores.
+                command.stamp(config, REVISION_PREVIA_A_ALEMBIC)
+            command.upgrade(config, "head")
         finally:
             config.attributes.pop("connection", None)

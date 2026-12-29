@@ -113,6 +113,10 @@ class ReporteCiudadano(Base):
     # descarta automáticamente, solo se deja marcado para revisión humana.
     posible_duplicado_de_id = Column(Integer, ForeignKey("reportes_ciudadanos.id"), nullable=True)
 
+    # Clave que genera la app por cada acción: un reintento tras perder la
+    # respuesta encuentra lo ya guardado en vez de crear otro registro.
+    clave_idempotencia = Column(String(64), nullable=True, unique=True, index=True)
+
     creado_en = Column(DateTime, default=ahora_utc)
 
 
@@ -129,6 +133,9 @@ class Solicitud(Base):
 
     categoria = Column(Enum(CategoriaNecesidad), nullable=False, index=True)
     estado = Column(Enum(EstadoSolicitud), default=EstadoSolicitud.pendiente, index=True)
+    # Clave de la entrega que cerró esta solicitud: reintentar la misma entrega
+    # no debe cerrar otra solicitud pendiente de la misma categoría.
+    clave_entrega = Column(String(64), nullable=True, unique=True, index=True)
 
     creado_en = Column(DateTime, default=ahora_utc)
     actualizado_en = Column(DateTime, default=ahora_utc, onupdate=ahora_utc)
@@ -197,6 +204,10 @@ class Colectivo(Base):
     descripcion = Column(Text, nullable=True)
     zona_cobertura = Column(String(300), nullable=True)
     contacto = Column(String(200), nullable=True)
+
+    # Clave que genera la app por cada acción: un reintento tras perder la
+    # respuesta encuentra lo ya guardado en vez de crear otro registro.
+    clave_idempotencia = Column(String(64), nullable=True, unique=True, index=True)
 
     verificado = Column(Boolean, default=False)
 

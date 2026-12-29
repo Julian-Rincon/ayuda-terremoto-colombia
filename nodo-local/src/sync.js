@@ -32,17 +32,18 @@ function resultadoBase(proximoIntentoEn = null) {
 }
 
 async function ejecutarAccion(accion, sesion) {
+  const clave = await db.asegurarClave(accion.id)
   if (accion.tipo === 'reporte') {
-    await api.crearReporte(accion.payload)
+    await api.crearReporte(accion.payload, clave)
   } else if (accion.tipo === 'colectivo') {
-    await api.crearColectivo(accion.payload)
+    await api.crearColectivo(accion.payload, clave)
   } else if (accion.tipo === 'entrega') {
     if (!sesion) {
       const error = new Error('No hay sesión activa para sincronizar esta entrega. Vuelve a iniciar sesión.')
       error.definitivo = true
       throw error
     }
-    await api.registrarEntrega(accion.payload.centroId, accion.payload.categoria, sesion.token)
+    await api.registrarEntrega(accion.payload.centroId, accion.payload.categoria, sesion.token, clave)
   } else {
     const error = new Error(`Tipo de acción desconocido: ${accion.tipo}`)
     error.definitivo = true

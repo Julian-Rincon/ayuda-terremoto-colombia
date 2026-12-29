@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
@@ -11,6 +12,8 @@ from app.database import Base
 from app.migraciones import (
     RUTA_ALEMBIC_INI,
     RUTA_MIGRACIONES,
+    REVISION_PREVIA_A_ALEMBIC,
+    _configuracion,
     aplicar_migraciones,
     bloquear_migraciones,
 )
@@ -89,10 +92,19 @@ def test_aplicar_migraciones_dos_veces_es_idempotente():
         _limpiar_motor(engine)
 
 
-def test_base_creada_por_create_all_se_marca_con_stamp():
+def test_base_previa_a_alembic_recibe_las_migraciones_posteriores():
     engine = _motor_limpio()
     try:
-        Base.metadata.create_all(bind=engine)
+        # Producción (0.1.0): esquema inicial con datos y sin alembic_version.
+        config = _configuracion()
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, REVISION_PREVIA_A_ALEMBIC)
+            connection.execute(text("DROP TABLE alembic_version"))
+            connection.execute(text(
+                "INSERT INTO centros_locales (id_territorio, nombre, departamento) "
+                "VALUES ('x', 'Centro X', 'X')"
+            ))
         with engine.connect() as connection:
             assert not inspect(connection).has_table("alembic_version")
 
@@ -105,6 +117,8 @@ def test_base_creada_por_create_all_se_marca_con_stamp():
             assert compare_metadata(
                 MigrationContext.configure(connection), Base.metadata
             ) == []
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT count(*) FROM centros_locales")).scalar() == 1
     finally:
         _limpiar_motor(engine)
 
